@@ -1,0 +1,19 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "shunya"
+version = "0.1.0"
+description = "A minimal coding agent harness built from scratch."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx2>=2.18.0",
+]
+
+[project.scripts]
+shunya = "shunya.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/shunya"]
