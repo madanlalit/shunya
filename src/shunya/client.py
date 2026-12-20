@@ -31,37 +31,36 @@ class ModelResponse:
 
     content: str
     usage: TokenUsage = field(default_factory=TokenUsage)
-    raw_message: dict[str, Any] = field(default_factory=dict)
 
 
 class LLMClient:
-    """Minimal, connection-pooling client for OpenAI-compatible /chat/completions."""
+    """Minimal, connection-pooling async client for OpenAI-compatible /chat/completions."""
 
     def __init__(
         self,
         config: LLMConfig,
-        http_client: httpx2.Client | None = None,
+        http_client: httpx2.AsyncClient | None = None,
     ) -> None:
         self.config = config
         self._owns_http = http_client is None
-        self._http = http_client or httpx2.Client(
+        self._http = http_client or httpx2.AsyncClient(
             base_url=config.base_url,
             headers={"Authorization": f"Bearer {config.api_key}"},
             timeout=config.timeout,
         )
 
-    def close(self) -> None:
+    async def aclose(self) -> None:
         """Close the underlying HTTP connection pool if owned by this client."""
         if self._owns_http:
-            self._http.close()
+            await self._http.aclose()
 
-    def __enter__(self) -> Self:
+    async def __aenter__(self) -> Self:
         return self
 
-    def __exit__(self, *_: object) -> None:
-        self.close()
+    async def __aexit__(self, *_: object) -> None:
+        await self.aclose()
 
-    def chat(
+    async def chat(
         self,
         messages: list[dict[str, Any]],
         model: str | None = None,
@@ -78,17 +77,28 @@ class LLMClient:
 
         try:
             if on_delta is None:
-                resp = self._http.post("/chat/completions", json=payload)
+                resp = await self._http.post("/chat/completions", json=payload)
                 resp.raise_for_status()
-                return self._parse_response(resp.json())
+                try:
+                    data = resp.json()
+                except ValueError as exc:
+                    raise APIError(
+                        f"Sarvam API returned invalid JSON: {exc}"
+                    ) from exc
+                return self._parse_response(data)
 
-            with self._http.stream("POST", "/chat/completions", json=payload) as resp:
+            async with self._http.stream(
+                "POST",
+                "/chat/completions",
+                json=payload,
+                headers={"Accept": "text/event-stream"},
+            ) as resp:
                 if resp.is_error:
-                    resp.read()
+                    await resp.aread()
                     resp.raise_for_status()
-                return self._parse_stream(resp, on_delta)
+                return await self._parse_stream(resp, on_delta)
         except httpx2.HTTPStatusError as exc:
-            detail = exc.response.text.strip()
+            detail = exc.response.text.strip()[:500]
             raise APIError(
                 f"Sarvam API HTTP {exc.response.status_code}: {detail}"
             ) from exc
@@ -98,29 +108,37 @@ class LLMClient:
     @staticmethod
     def _parse_response(data: dict[str, Any]) -> ModelResponse:
         choices = data.get("choices") or []
-        message = choices[0].get("message", {}) if choices else {}
+        message = (choices[0].get("message") or {}) if choices else {}
         return ModelResponse(
             content=message.get("content") or "",
             usage=_parse_usage(data.get("usage")),
-            raw_message=message,
         )
 
     @staticmethod
-    def _parse_stream(
+    async def _parse_stream(
         resp: httpx2.Response,
         on_delta: Callable[[str], None],
     ) -> ModelResponse:
         chunks: list[str] = []
         usage = TokenUsage()
 
-        for line in resp.iter_lines():
+        async for line in resp.aiter_lines():
             if not line or not line.startswith("data:"):
                 continue
             payload_str = line[5:].strip()
             if payload_str == "[DONE]":
                 break
 
-            event = json.loads(payload_str)
+            try:
+                event = json.loads(payload_str)
+            except json.JSONDecodeError as exc:
+                raise APIError(
+                    f"Sarvam API returned invalid SSE JSON: {exc}"
+                ) from exc
+            if not isinstance(event, dict):
+                raise APIError(
+                    f"Sarvam API returned unexpected SSE event: {event!r}"
+                )
             choices = event.get("choices") or []
             if choices:
                 delta = choices[0].get("delta") or {}
@@ -132,12 +150,7 @@ class LLMClient:
             if event.get("usage"):
                 usage = _parse_usage(event["usage"])
 
-        content = "".join(chunks)
-        return ModelResponse(
-            content=content,
-            usage=usage,
-            raw_message={"role": "assistant", "content": content},
-        )
+        return ModelResponse(content="".join(chunks), usage=usage)
 
 
 def _parse_usage(raw: dict[str, Any] | None) -> TokenUsage:
