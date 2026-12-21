@@ -1,4 +1,4 @@
-"""Collapsible bash tool call card widget."""
+"""Collapsible bash tool call card widget (pi style)."""
 
 from __future__ import annotations
 
@@ -15,27 +15,39 @@ from shunya.tui.format import fmt_elapsed_precise, single_line_command
 
 MAX_HEADER_CMD_LEN = 88
 
+
 class ToolCallCard(Vertical):
-    """Collapsible monochrome card displaying a bash tool call and its output."""
+    """Quiet muted inline '$ <cmd>' block with expandable output."""
 
     DEFAULT_CSS = """
     ToolCallCard {
         width: 1fr;
         height: auto;
-        margin: 1 0;
-        background: $shunya-code-bg;
-        border: solid $shunya-rule;
+        margin: 0 0 1 0;
+        padding: 0;
+        background: $foreground 4%;
+        border: none;
+    }
+
+    ToolCallCard.error {
+        background: $error 8%;
     }
 
     ToolCallCard > .tool-header {
         width: 100%;
         height: 1;
-        padding: 0 1;
+        padding: 0 2;
         background: transparent;
     }
 
     ToolCallCard > .tool-header:hover {
         background: $foreground 4%;
+    }
+
+    ToolCallCard > .tool-header > .tool-command {
+        width: 1fr;
+        height: 1;
+        color: $shunya-code-fg;
     }
 
     ToolCallCard > .tool-header > .tool-glyph {
@@ -52,16 +64,10 @@ class ToolCallCard(Vertical):
         color: $error;
     }
 
-    ToolCallCard > .tool-header > .tool-command {
-        width: 1fr;
-        height: 1;
-        color: $shunya-code-fg;
-    }
-
     ToolCallCard > .tool-header > .tool-meta {
         width: auto;
         height: 1;
-        margin: 0 1 0 2;
+        margin: 0 1 0 1;
         color: $text-muted;
     }
 
@@ -75,9 +81,8 @@ class ToolCallCard(Vertical):
         display: none;
         width: 100%;
         height: auto;
-        max-height: 18;
-        padding: 1 2;
-        border-top: solid $shunya-rule;
+        max-height: 16;
+        padding: 0 2 1 2;
         overflow-y: auto;
         scrollbar-size-vertical: 1;
     }
@@ -96,7 +101,7 @@ class ToolCallCard(Vertical):
     ToolCallCard > .tool-body > .tool-output {
         width: 1fr;
         height: auto;
-        color: $foreground 88%;
+        color: $text-muted;
     }
     """
 
@@ -107,8 +112,11 @@ class ToolCallCard(Vertical):
 
     def compose(self) -> ComposeResult:
         with Horizontal(classes="tool-header"):
+            yield Label(
+                f"$ {single_line_command(self.command, MAX_HEADER_CMD_LEN)}",
+                classes="tool-command",
+            )
             yield Label("◌", classes="tool-glyph")
-            yield Label(f"$ {single_line_command(self.command)}", classes="tool-command")
             yield Label("running", classes="tool-meta")
             yield Label("▸", classes="tool-chevron")
         with VerticalScroll(classes="tool-body"):
@@ -117,8 +125,9 @@ class ToolCallCard(Vertical):
             yield Static("", markup=False, classes="tool-output")
 
     def on_click(self, event: events.Click) -> None:
-        # Toggle expand/collapse when clicking anywhere on the header row.
-        if any(node.has_class("tool-header") for node in event.widget.ancestors_with_self):
+        if any(
+            node.has_class("tool-header") for node in event.widget.ancestors_with_self
+        ):
             event.stop()
             self.toggle_expanded()
 
@@ -145,5 +154,3 @@ class ToolCallCard(Vertical):
             self.query_one(".tool-glyph", Label).update("×" if result.is_error else "✓")
             self.query_one(".tool-meta", Label).update("  ·  ".join(meta_parts))
             self.query_one(".tool-output", Static).update(result.output)
-
-

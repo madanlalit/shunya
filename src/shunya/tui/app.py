@@ -172,8 +172,12 @@ class ShunyaApp(App[None]):
         self.query_one("#header-workspace", Static).update(
             self._header_workspace_label()
         )
-        input_panel = self.query_one("#input-panel", Horizontal)
-        input_panel.border_subtitle = self.session.model
+        mode = self.session.permissions.mode
+        footer_parts: list[tuple[str, str]] = [(self.session.model, "$text-muted")]
+        if self.session.tools_enabled:
+            mode_style = "$warning" if mode == "auto" else "$text-muted"
+            footer_parts.extend([("  ·  ", "$text-muted"), (mode, mode_style)])
+        self.query_one("#footer-model", Static).update(Content.assemble(*footer_parts))
         self._update_context_usage()
 
     def compose(self) -> ComposeResult:
@@ -191,7 +195,11 @@ class ShunyaApp(App[None]):
             yield OptionPicker(id="option-picker", classes="hidden")
             yield SlashMenu(id="slash-menu", classes="hidden")
             with Horizontal(id="input-panel"):
+                yield Static("›", id="prompt-glyph")
                 yield Input(id="prompt")
+            with Horizontal(id="footer-bar"):
+                yield Static("", id="footer-hint")
+                yield Static("", id="footer-model")
 
     async def on_mount(self) -> None:
         self.register_theme(DEFAULT_THEME)
@@ -252,7 +260,7 @@ class ShunyaApp(App[None]):
                     await transcript.mount(
                         Vertical(
                             Horizontal(
-                                Static(" ", classes="assistant-gutter"),
+                                Static("", classes="assistant-gutter"),
                                 Vertical(active_stream, classes="assistant-content"),
                                 classes="assistant-row",
                             ),
@@ -285,7 +293,7 @@ class ShunyaApp(App[None]):
                     await transcript.mount(
                         Vertical(
                             Horizontal(
-                                Static(" ", classes="assistant-gutter"),
+                                Static("", classes="assistant-gutter"),
                                 Vertical(active_stream, classes="assistant-content"),
                                 classes="assistant-row",
                             ),
@@ -622,6 +630,7 @@ class ShunyaApp(App[None]):
             parsed = parse_permission_mode(option_id)
             if parsed is not None:
                 self.session.permissions.mode = parsed
+                self._render_chrome()
                 self._close_picker()
             return
 
@@ -713,6 +722,7 @@ class ShunyaApp(App[None]):
                     await self._post_notice("Usage: /settings permissions ask|auto")
                     return
                 self.session.permissions.mode = parsed
+                self._render_chrome()
                 return
             if key == "theme":
                 if len(args) < 2:
@@ -757,12 +767,11 @@ class ShunyaApp(App[None]):
         await transcript.mount(
             Horizontal(
                 Static(prompt, markup=False, classes="user-text"),
-                Static(now_str(), classes="timestamp"),
                 classes="user-message",
             )
         )
 
-        gutter = Static("◌", classes="assistant-gutter")
+        gutter = Static("", classes="assistant-gutter")
         thought = Static(
             shimmer("thinking…", 0, "$primary", "$text-muted"),
             classes="thought",
@@ -822,7 +831,7 @@ class ShunyaApp(App[None]):
         if turn.first_token is None:
             turn.first_token = time.monotonic()
             turn.widgets.thought.add_class("hidden")
-            turn.widgets.gutter.update("·")
+            turn.widgets.gutter.update("")
         turn.phase = "writing"
         turn.buffer.append(chunk)
 
@@ -852,7 +861,7 @@ class ShunyaApp(App[None]):
             return
         await self._flush_stream()
         turn.widgets.thought.add_class("hidden")
-        turn.widgets.gutter.update("·")
+        turn.widgets.gutter.update("")
         turn.widgets.body = None
         turn.step_text = ""
         turn.phase = "running bash"
@@ -868,7 +877,7 @@ class ShunyaApp(App[None]):
             return
         await self._flush_stream()
         turn.widgets.thought.add_class("hidden")
-        turn.widgets.gutter.update("·")
+        turn.widgets.gutter.update("")
         pending = turn.widgets.active_cards.get(event.call_id)
         if pending:
             card = pending.popleft()
@@ -956,7 +965,7 @@ class ShunyaApp(App[None]):
             await self._flush_stream()
             elapsed = time.monotonic() - turn.start
             turn.widgets.thought.add_class("hidden")
-            turn.widgets.gutter.update(" ")
+            turn.widgets.gutter.update("")
             parts = [fmt_elapsed_precise(elapsed)]
             out_tok = self.session.last_turn_usage.completion_tokens
             if out_tok > 0:
@@ -979,7 +988,7 @@ class ShunyaApp(App[None]):
                 await turn.widgets.container.remove()
             else:
                 turn.widgets.thought.add_class("hidden")
-                turn.widgets.gutter.update(" ")
+                turn.widgets.gutter.update("")
                 turn.widgets.meta.update(Content.assemble(("cancelled", "$text-muted")))
                 turn.widgets.meta.remove_class("hidden")
             self._scroll_to_bottom()
@@ -998,7 +1007,7 @@ class ShunyaApp(App[None]):
                 await turn.widgets.container.remove()
             else:
                 turn.widgets.thought.add_class("hidden")
-                turn.widgets.gutter.update(" ")
+                turn.widgets.gutter.update("")
                 turn.widgets.meta.update(Content.assemble(("failed", "$error")))
                 turn.widgets.meta.remove_class("hidden")
             await self.query_one("#transcript", VerticalScroll).mount(
