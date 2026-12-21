@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 import tomllib
@@ -44,6 +45,8 @@ from shunya.core.agent import (
     ToolCallStarted,
 )
 from shunya.core.permissions import ApprovalDecision, ApprovalRequest
+from shunya.core.sessions import ToolReplayMeta
+from shunya.core.tools import ToolResult
 from shunya.tui.widgets import ApprovalBar, ToolCallCard
 
 FLUSH_INTERVAL = 0.05
@@ -787,6 +790,7 @@ class ShunyaApp(App[None]):
         *,
         theme: str = DEFAULT_THEME_NAME,
         context_window: int = DEFAULT_CONTEXT_WINDOW,
+        resume_tool_meta: dict[str, deque[ToolReplayMeta]] | None = None,
     ) -> None:
         super().__init__()
         self.session = session
@@ -800,6 +804,7 @@ class ShunyaApp(App[None]):
         self._spinner_index = 0
         self._requested_theme = theme
         self._context_window = context_window
+        self._resume_tool_meta = resume_tool_meta or {}
         self._history: list[str] = []
         self._history_index: int | None = None
         self._history_draft = ""
@@ -845,7 +850,7 @@ class ShunyaApp(App[None]):
             with Horizontal(id="input-panel"):
                 yield Input(id="prompt")
 
-    def on_mount(self) -> None:
+    async def on_mount(self) -> None:
         self.register_theme(DEFAULT_THEME)
         for theme in _discover_themes().values():
             self.register_theme(theme)
@@ -861,9 +866,105 @@ class ShunyaApp(App[None]):
         )
 
         self._render_chrome()
+        await self._replay_history()
         self.query_one("#prompt", Input).focus()
         self.set_interval(FLUSH_INTERVAL, self._flush_stream)
         self.set_interval(0.1, self._tick)
+
+    async def _replay_history(self) -> None:
+        """Mount resumed conversation messages and collapsed tool cards."""
+        if len(self.session.messages) <= 1:
+            return
+        transcript = self.query_one("#transcript", VerticalScroll)
+        active_stream: Vertical | None = None
+        pending_commands: dict[str, deque[str]] = {}
+        meta_queues: dict[str, deque[ToolReplayMeta]] = {
+            cid: deque(items) for cid, items in self._resume_tool_meta.items()
+        }
+
+        for msg in self.session.messages:
+            role = msg.get("role")
+            if role == "system":
+                continue
+            if role == "user":
+                active_stream = None
+                content = msg.get("content")
+                text = content if isinstance(content, str) else ""
+                if text and (not self._history or self._history[-1] != text):
+                    self._history.append(text)
+                await transcript.mount(
+                    Horizontal(
+                        Static(text, markup=False, classes="user-text"),
+                        classes="user-message",
+                    )
+                )
+            elif role == "assistant":
+                if active_stream is None:
+                    active_stream = Vertical(classes="assistant-stream")
+                    await transcript.mount(
+                        Vertical(
+                            Horizontal(
+                                Static(" ", classes="assistant-gutter"),
+                                Vertical(active_stream, classes="assistant-content"),
+                                classes="assistant-row",
+                            ),
+                            classes="assistant-message",
+                        )
+                    )
+                content = msg.get("content")
+                if isinstance(content, str) and content:
+                    await active_stream.mount(
+                        ShunyaMarkdown(content, classes="assistant-body")
+                    )
+                for tc in msg.get("tool_calls") or []:
+                    if not isinstance(tc, dict):
+                        continue
+                    cid = str(tc.get("id") or "")
+                    fn = tc.get("function") or {}
+                    cmd = str(fn.get("name") or "bash")
+                    raw_args = fn.get("arguments")
+                    if isinstance(raw_args, str) and raw_args.strip():
+                        with suppress(json.JSONDecodeError, TypeError):
+                            parsed = json.loads(raw_args)
+                            if isinstance(parsed, dict) and isinstance(
+                                parsed.get("command"), str
+                            ):
+                                cmd = parsed["command"]
+                    pending_commands.setdefault(cid, deque()).append(cmd)
+            elif role == "tool":
+                if active_stream is None:
+                    active_stream = Vertical(classes="assistant-stream")
+                    await transcript.mount(
+                        Vertical(
+                            Horizontal(
+                                Static(" ", classes="assistant-gutter"),
+                                Vertical(active_stream, classes="assistant-content"),
+                                classes="assistant-row",
+                            ),
+                            classes="assistant-message",
+                        )
+                    )
+                cid = str(msg.get("tool_call_id") or "")
+                output = msg.get("content")
+                out_text = output if isinstance(output, str) else ""
+                meta_q = meta_queues.get(cid)
+                meta = meta_q.popleft() if meta_q else None
+                cmd_q = pending_commands.get(cid)
+                fallback_cmd = cmd_q.popleft() if cmd_q else "bash"
+                cmd = meta.command if meta is not None and meta.command else fallback_cmd
+                result = ToolResult(
+                    output=out_text,
+                    is_error=meta.is_error if meta is not None else False,
+                    exit_code=meta.exit_code if meta is not None else None,
+                )
+                duration_s = meta.duration_s if meta is not None else 0.0
+                card = ToolCallCard(cmd)
+                await active_stream.mount(card)
+                card.finish(result, duration_s)
+
+        self._resume_tool_meta = {}
+        self._update_context_usage()
+        self._scroll_to_bottom(force=True)
 
     def watch_theme(self, theme_name: str) -> None:
         if self.is_mounted:
@@ -1280,11 +1381,13 @@ async def run_tui(
     *,
     theme: str = DEFAULT_THEME_NAME,
     context_window: int = DEFAULT_CONTEXT_WINDOW,
+    resume_tool_meta: dict[str, deque[ToolReplayMeta]] | None = None,
 ) -> int:
     """Launch the Textual TUI for the given session."""
     await ShunyaApp(
         session,
         theme=theme,
         context_window=context_window,
+        resume_tool_meta=resume_tool_meta,
     ).run_async()
     return 0

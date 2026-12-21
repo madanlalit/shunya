@@ -13,6 +13,7 @@ from typing import Any
 from shunya.core.client import LLMClient, TokenUsage, ToolCall
 from shunya.core.context import build_system_prompt
 from shunya.core.permissions import ApprovalCallback, PermissionGate
+from shunya.core.sessions import LoadedSession, SessionStore, ToolReplayMeta
 from shunya.core.tools import BASH_TOOL_NAME, BASH_TOOL_SCHEMA, ToolResult, run_bash
 
 
@@ -112,10 +113,12 @@ class AgentSession:
     permissions: PermissionGate = field(default_factory=PermissionGate)
     max_turns: int | None = None
     system_prompt: str = ""
+    store: SessionStore | None = None
     messages: list[dict[str, Any]] = field(init=False)
     usage: TokenUsage = field(default_factory=TokenUsage, init=False)
     last_usage: TokenUsage = field(default_factory=TokenUsage, init=False)
     last_turn_usage: TokenUsage = field(default_factory=TokenUsage, init=False)
+    last_persist_error: str | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         self.cwd = self.cwd.resolve()
@@ -124,9 +127,50 @@ class AgentSession:
                 self.cwd, tools_enabled=self.tools_enabled
             )
         self.messages = [{"role": "system", "content": self.system_prompt}]
+        if self.store is not None and self.store.path is None:
+            self.store.start_new(
+                cwd=self.cwd,
+                model=self.model,
+                system_prompt=self.system_prompt,
+            )
+
+    @classmethod
+    def from_loaded(
+        cls,
+        loaded: LoadedSession,
+        *,
+        client: LLMClient,
+        model: str | None = None,
+        cwd: Path | None = None,
+        tools_enabled: bool = True,
+        permissions: PermissionGate | None = None,
+        max_turns: int | None = None,
+        store: SessionStore | None = None,
+    ) -> AgentSession:
+        """Resume an AgentSession from a previously persisted LoadedSession."""
+        resolved_model = model or loaded.model
+        resolved_cwd = (cwd or Path(loaded.cwd) if loaded.cwd else Path.cwd()).resolve()
+        if store is not None:
+            store.attach(loaded)
+        session = cls(
+            client=client,
+            model=resolved_model,
+            cwd=resolved_cwd,
+            tools_enabled=tools_enabled,
+            permissions=permissions or PermissionGate(),
+            max_turns=max_turns,
+            system_prompt=loaded.system_prompt,
+            store=store,
+        )
+        if loaded.messages:
+            session.messages = list(loaded.messages)
+        session.usage = loaded.usage
+        session.last_usage = loaded.last_usage
+        session.last_turn_usage = TokenUsage()
+        return session
 
     def reset(self) -> None:
-        """Rebuild project context and clear conversation history and counters."""
+        """Rebuild project context, clear history/counters, and start a fresh session."""
         self.system_prompt = build_system_prompt(
             self.cwd, tools_enabled=self.tools_enabled
         )
@@ -134,7 +178,30 @@ class AgentSession:
         self.usage = TokenUsage()
         self.last_usage = TokenUsage()
         self.last_turn_usage = TokenUsage()
+        self.last_persist_error = None
         self.permissions.reset()
+        if self.store is not None:
+            self.store.start_new(
+                cwd=self.cwd,
+                model=self.model,
+                system_prompt=self.system_prompt,
+            )
+
+    def _persist_turn(
+        self, turn_start: int, tool_meta: list[ToolReplayMeta]
+    ) -> None:
+        if self.store is None:
+            return
+        try:
+            self.store.append_turn(
+                self.messages[turn_start:],
+                usage=self.usage,
+                last_usage=self.last_usage,
+                tool_meta=tool_meta,
+            )
+            self.last_persist_error = None
+        except OSError as exc:
+            self.last_persist_error = str(exc)
 
     async def ask(
         self,
@@ -147,6 +214,7 @@ class AgentSession:
         """Execute one user turn (with optional bash tool loop); roll back on failure."""
         turn_start = len(self.messages)
         turn_usage = TokenUsage()
+        turn_tool_meta: list[ToolReplayMeta] = []
         self.messages.append({"role": "user", "content": user_text})
         tools = [BASH_TOOL_SCHEMA] if self.tools_enabled else None
         tool_choice = "auto" if self.tools_enabled else None
@@ -170,6 +238,7 @@ class AgentSession:
                 if not self.tools_enabled or not reply.tool_calls:
                     self.messages.append({"role": "assistant", "content": reply.content})
                     self.last_turn_usage = turn_usage
+                    self._persist_turn(turn_start, turn_tool_meta)
                     return reply.content
 
                 self.messages.append(
@@ -177,11 +246,12 @@ class AgentSession:
                 )
 
                 for tc in reply.tool_calls:
-                    result = await self._execute_tool_call(
+                    result, meta = await self._execute_tool_call(
                         tc,
                         on_event=on_event,
                         confirm_command=confirm_command,
                     )
+                    turn_tool_meta.append(meta)
                     self.messages.append(
                         {
                             "role": "tool",
@@ -196,6 +266,7 @@ class AgentSession:
             notice = f"Stopped after reaching max turns ({self.max_turns})."
             self.messages.append({"role": "assistant", "content": notice})
             self.last_turn_usage = turn_usage
+            self._persist_turn(turn_start, turn_tool_meta)
             return notice
         except BaseException:
             # Keep conversation history free of dangling assistant.tool_calls.
@@ -208,21 +279,24 @@ class AgentSession:
         *,
         on_event: Callable[[AgentEvent], None] | None,
         confirm_command: ApprovalCallback | None,
-    ) -> ToolResult:
+    ) -> tuple[ToolResult, ToolReplayMeta]:
         if tc.name != BASH_TOOL_NAME:
             result = ToolResult(
                 output=f"Error: unknown tool {tc.name!r}. Only '{BASH_TOOL_NAME}' is available.",
                 is_error=True,
             )
+            label = tc.name or "?"
             if on_event is not None:
-                on_event(ToolCallFinished(tc.id, tc.name or "?", result, 0.0))
-            return result
+                on_event(ToolCallFinished(tc.id, label, result, 0.0))
+            return result, ToolReplayMeta(call_id=tc.id, command=label, is_error=True)
 
         parsed = _parse_bash_args(tc.arguments)
         if isinstance(parsed, ToolResult):
             if on_event is not None:
                 on_event(ToolCallFinished(tc.id, BASH_TOOL_NAME, parsed, 0.0))
-            return parsed
+            return parsed, ToolReplayMeta(
+                call_id=tc.id, command=BASH_TOOL_NAME, is_error=True
+            )
 
         command, timeout = parsed
         allowed, reason = await self.permissions.authorize(
@@ -234,7 +308,9 @@ class AgentSession:
             result = ToolResult(output=reason or "Command denied.", is_error=True)
             if on_event is not None:
                 on_event(ToolCallFinished(tc.id, command, result, 0.0))
-            return result
+            return result, ToolReplayMeta(
+                call_id=tc.id, command=command, is_error=True
+            )
 
         if on_event is not None:
             on_event(ToolCallStarted(tc.id, command))
@@ -245,4 +321,10 @@ class AgentSession:
 
         if on_event is not None:
             on_event(ToolCallFinished(tc.id, command, result, duration_s))
-        return result
+        return result, ToolReplayMeta(
+            call_id=tc.id,
+            command=command,
+            is_error=result.is_error,
+            exit_code=result.exit_code,
+            duration_s=duration_s,
+        )

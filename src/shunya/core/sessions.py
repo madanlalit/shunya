@@ -1,0 +1,397 @@
+"""Append-only JSONL session persistence under ~/.shunya/sessions/."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from shunya.config import SESSIONS_DIR
+from shunya.core.client import TokenUsage
+
+SESSION_VERSION = 1
+MAX_TITLE_LEN = 64
+
+
+def _now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _short_title(text: str, max_len: int = MAX_TITLE_LEN) -> str:
+    compact = " ".join(text.strip().splitlines())
+    if len(compact) <= max_len:
+        return compact
+    return compact[: max_len - 1] + "…"
+
+
+def _usage_to_dict(usage: TokenUsage) -> dict[str, int]:
+    return {
+        "prompt_tokens": usage.prompt_tokens,
+        "completion_tokens": usage.completion_tokens,
+        "total_tokens": usage.total_tokens,
+    }
+
+
+def _usage_from_dict(raw: Any) -> TokenUsage:
+    if not isinstance(raw, dict):
+        return TokenUsage()
+    prompt = raw.get("prompt_tokens") or 0
+    completion = raw.get("completion_tokens") or 0
+    total = raw.get("total_tokens") or (prompt + completion)
+    return TokenUsage(
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        total_tokens=total,
+    )
+
+
+@dataclass(frozen=True)
+class ToolReplayMeta:
+    """Metadata saved alongside a tool message for faithful TUI replay."""
+
+    call_id: str
+    command: str
+    is_error: bool = False
+    exit_code: int | None = None
+    duration_s: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "call_id": self.call_id,
+            "command": self.command,
+            "is_error": self.is_error,
+            "exit_code": self.exit_code,
+            "duration_s": self.duration_s,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> ToolReplayMeta:
+        return cls(
+            call_id=str(raw.get("call_id") or ""),
+            command=str(raw.get("command") or ""),
+            is_error=bool(raw.get("is_error", False)),
+            exit_code=raw.get("exit_code"),
+            duration_s=float(raw.get("duration_s") or 0.0),
+        )
+
+
+@dataclass(frozen=True)
+class SessionSummary:
+    """Compact summary row for listing and picking past sessions."""
+
+    id: str
+    path: Path
+    cwd: str
+    model: str
+    created_at: str
+    updated_at: str
+    title: str
+    message_count: int
+    total_tokens: int
+
+
+@dataclass
+class LoadedSession:
+    """Full state reconstructed from a session JSONL file."""
+
+    id: str
+    path: Path
+    cwd: str
+    model: str
+    system_prompt: str
+    messages: list[dict[str, Any]]
+    usage: TokenUsage = field(default_factory=TokenUsage)
+    last_usage: TokenUsage = field(default_factory=TokenUsage)
+    tool_meta: dict[str, deque[ToolReplayMeta]] = field(default_factory=dict)
+
+
+class SessionError(ValueError):
+    """Raised when a requested session cannot be found or loaded."""
+
+
+class SessionStore:
+    """Manages creating, appending, listing, and loading JSONL session files."""
+
+    def __init__(self, directory: Path = SESSIONS_DIR) -> None:
+        self.directory = directory
+        self.session_id: str | None = None
+        self.path: Path | None = None
+        self._header_written = False
+        self._cwd: str = ""
+        self._model: str = ""
+        self._system_prompt: str = ""
+        self._created_at: str = ""
+
+    def start_new(self, *, cwd: Path, model: str, system_prompt: str) -> None:
+        """Prepare a new lazy session (directory/file created on first saved turn)."""
+        now = datetime.now().astimezone()
+        self.session_id = uuid.uuid4().hex[:8]
+        stamp = now.strftime("%Y%m%d-%H%M%S")
+        self.path = self.directory / f"{stamp}_{self.session_id}.jsonl"
+        self._header_written = False
+        self._cwd = str(cwd.resolve())
+        self._model = model
+        self._system_prompt = system_prompt
+        self._created_at = now.isoformat(timespec="seconds")
+
+    def attach(self, loaded: LoadedSession) -> None:
+        """Continue appending to an existing loaded session file."""
+        self.session_id = loaded.id
+        self.path = loaded.path
+        self._header_written = True
+        self._cwd = loaded.cwd
+        self._model = loaded.model
+        self._system_prompt = loaded.system_prompt
+        self._created_at = ""
+
+    def append_turn(
+        self,
+        new_messages: list[dict[str, Any]],
+        *,
+        usage: TokenUsage,
+        last_usage: TokenUsage,
+        tool_meta: list[ToolReplayMeta] | None = None,
+    ) -> None:
+        """Append one completed turn's messages and usage totals as JSONL lines."""
+        if not new_messages or self.path is None or self.session_id is None:
+            return
+
+        self.directory.mkdir(parents=True, exist_ok=True)
+        ts = _now_iso()
+        records: list[dict[str, Any]] = []
+
+        if not self._header_written:
+            records.append(
+                {
+                    "type": "session",
+                    "version": SESSION_VERSION,
+                    "id": self.session_id,
+                    "created_at": self._created_at or ts,
+                    "cwd": self._cwd,
+                    "model": self._model,
+                    "system_prompt": self._system_prompt,
+                }
+            )
+
+        meta_by_id: dict[str, deque[ToolReplayMeta]] = {}
+        for item in tool_meta or []:
+            meta_by_id.setdefault(item.call_id, deque()).append(item)
+
+        for msg in new_messages:
+            rec: dict[str, Any] = {
+                "type": "message",
+                "ts": ts,
+                "message": msg,
+            }
+            if msg.get("role") == "tool":
+                call_id = str(msg.get("tool_call_id") or "")
+                pending = meta_by_id.get(call_id)
+                if pending:
+                    rec["meta"] = pending.popleft().to_dict()
+            records.append(rec)
+
+        records.append(
+            {
+                "type": "usage",
+                "ts": ts,
+                "usage": _usage_to_dict(usage),
+                "last_usage": _usage_to_dict(last_usage),
+            }
+        )
+
+        payload = "".join(
+            json.dumps(rec, ensure_ascii=False) + "\n" for rec in records
+        )
+        with self.path.open("a", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+        self._header_written = True
+
+    def _read_summary(self, path: Path) -> SessionSummary | None:
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return None
+        if not lines:
+            return None
+
+        try:
+            header = json.loads(lines[0])
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(header, dict) or header.get("type") != "session":
+            return None
+
+        session_id = str(header.get("id") or path.stem)
+        created_at = str(header.get("created_at") or "")
+        updated_at = created_at
+        cwd = str(header.get("cwd") or "")
+        model = str(header.get("model") or "")
+        title = ""
+        message_count = 0
+        total_tokens = 0
+
+        for line in lines[1:]:
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("ts"):
+                updated_at = str(rec["ts"])
+            rtype = rec.get("type")
+            if rtype == "message":
+                msg = rec.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                message_count += 1
+                if not title and msg.get("role") == "user":
+                    content = msg.get("content")
+                    if isinstance(content, str) and content.strip():
+                        title = _short_title(content)
+            elif rtype == "usage":
+                usage = _usage_from_dict(rec.get("usage"))
+                total_tokens = usage.total_tokens
+
+        if not title:
+            title = "(empty)"
+        return SessionSummary(
+            id=session_id,
+            path=path,
+            cwd=cwd,
+            model=model,
+            created_at=created_at,
+            updated_at=updated_at,
+            title=title,
+            message_count=message_count,
+            total_tokens=total_tokens,
+        )
+
+    def list_sessions(
+        self,
+        *,
+        cwd: Path | None = None,
+        limit: int = 20,
+    ) -> list[SessionSummary]:
+        """Return newest-first summaries, optionally filtered to cwd."""
+        if not self.directory.is_dir():
+            return []
+        target_cwd = str(cwd.resolve()) if cwd is not None else None
+        summaries: list[SessionSummary] = []
+        for path in self.directory.glob("*.jsonl"):
+            summary = self._read_summary(path)
+            if summary is None:
+                continue
+            if target_cwd is not None and summary.cwd != target_cwd:
+                continue
+            summaries.append(summary)
+        summaries.sort(
+            key=lambda s: (s.updated_at, s.path.name),
+            reverse=True,
+        )
+        return summaries[:limit]
+
+    def resolve_path(self, ref: str | Path) -> Path:
+        """Resolve a session file path, exact ID, or unique ID prefix."""
+        candidate = Path(ref)
+        if candidate.is_file():
+            return candidate
+        in_dir = self.directory / str(ref)
+        if in_dir.is_file():
+            return in_dir
+
+        ref_str = str(ref).strip()
+        if not ref_str:
+            raise SessionError("Session reference must not be empty.")
+
+        all_sessions = self.list_sessions(cwd=None, limit=10_000)
+        exact = [s for s in all_sessions if s.id == ref_str]
+        if len(exact) == 1:
+            return exact[0].path
+        prefix = [s for s in all_sessions if s.id.startswith(ref_str)]
+        if len(prefix) == 1:
+            return prefix[0].path
+        if len(prefix) > 1:
+            matches = ", ".join(s.id for s in prefix[:5])
+            raise SessionError(
+                f"Ambiguous session ID {ref_str!r}; matches: {matches}."
+            )
+        raise SessionError(f"Session not found: {ref_str!r}.")
+
+    def load(self, ref: str | Path) -> LoadedSession:
+        """Load a full session state from path, ID, or unique ID prefix."""
+        path = self.resolve_path(ref)
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError as exc:
+            raise SessionError(f"Failed to read session {path}: {exc}") from exc
+        if not lines:
+            raise SessionError(f"Session file is empty: {path}")
+
+        try:
+            header = json.loads(lines[0])
+        except json.JSONDecodeError as exc:
+            raise SessionError(f"Corrupt session header in {path}: {exc}") from exc
+        if not isinstance(header, dict) or header.get("type") != "session":
+            raise SessionError(f"Invalid session header in {path}.")
+
+        session_id = str(header.get("id") or path.stem)
+        cwd = str(header.get("cwd") or "")
+        model = str(header.get("model") or "")
+        system_prompt = str(header.get("system_prompt") or "")
+
+        messages: list[dict[str, Any]] = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+
+        usage = TokenUsage()
+        last_usage = TokenUsage()
+        tool_meta: dict[str, deque[ToolReplayMeta]] = {}
+
+        for line in lines[1:]:
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            rtype = rec.get("type")
+            if rtype == "message":
+                msg = rec.get("message")
+                if isinstance(msg, dict) and msg.get("role"):
+                    messages.append(msg)
+                    raw_meta = rec.get("meta")
+                    if isinstance(raw_meta, dict):
+                        meta = ToolReplayMeta.from_dict(raw_meta)
+                        tool_meta.setdefault(meta.call_id, deque()).append(meta)
+            elif rtype == "usage":
+                usage = _usage_from_dict(rec.get("usage"))
+                last_usage = _usage_from_dict(rec.get("last_usage"))
+
+        return LoadedSession(
+            id=session_id,
+            path=path,
+            cwd=cwd,
+            model=model,
+            system_prompt=system_prompt,
+            messages=messages,
+            usage=usage,
+            last_usage=last_usage,
+            tool_meta=tool_meta,
+        )
+
+    def latest(self, *, cwd: Path | None = None) -> LoadedSession | None:
+        """Load the most recent session for cwd, or None if none exists."""
+        recent = self.list_sessions(cwd=cwd, limit=1)
+        if not recent:
+            return None
+        return self.load(recent[0].path)

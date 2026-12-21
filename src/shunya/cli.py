@@ -25,6 +25,12 @@ from shunya.core.agent import (
 from shunya.core.client import APIError, LLMClient
 from shunya.config import ConfigError, LLMConfig
 from shunya.core.permissions import ApprovalDecision, ApprovalRequest, PermissionGate
+from shunya.core.sessions import (
+    LoadedSession,
+    SessionError,
+    SessionStore,
+    SessionSummary,
+)
 
 err_console = Console(stderr=True, soft_wrap=True)
 
@@ -81,9 +87,57 @@ async def _repl_confirm(req: ApprovalRequest) -> ApprovalDecision:
         err_console.print("[dim]Please enter y, a, or n.[/]")
 
 
+def _fmt_session_line(idx: int, s: SessionSummary) -> str:
+    when = s.updated_at[:16].replace("T", " ") if s.updated_at else "?"
+    tok = f"  {s.total_tokens} tok" if s.total_tokens else ""
+    return f"  [{idx}] {s.id}  {when}  ({s.message_count} msgs{tok})  {s.title}"
+
+
+def _pick_session(store: SessionStore, cwd: Path) -> LoadedSession | None:
+    """List recent sessions and let the user pick one interactively."""
+    sessions = store.list_sessions(cwd=cwd, limit=20)
+    header = "Recent sessions for this directory:"
+    if not sessions:
+        sessions = store.list_sessions(cwd=None, limit=20)
+        header = "No sessions for this directory. Recent sessions:"
+    if not sessions:
+        err_console.print("[dim]No saved sessions found.[/]")
+        return None
+
+    err_console.print(f"[bold]{header}[/]")
+    for idx, s in enumerate(sessions, start=1):
+        err_console.print(escape(_fmt_session_line(idx, s)))
+
+    if not sys.stdin.isatty():
+        return None
+
+    while True:
+        try:
+            raw = err_console.input("\n[dim]Select number or ID (Enter to cancel): [/]").strip()
+        except (EOFError, KeyboardInterrupt):
+            err_console.print()
+            return None
+        if not raw:
+            return None
+        if raw.isdigit():
+            pos = int(raw)
+            if 1 <= pos <= len(sessions):
+                return store.load(sessions[pos - 1].path)
+            err_console.print("[dim]Invalid number.[/]")
+            continue
+        try:
+            return store.load(raw)
+        except SessionError as exc:
+            err_console.print(f"[red]{escape(str(exc))}[/]")
+
+
 async def run_headless(session: AgentSession, prompt: str) -> int:
     """Run one prompt non-interactively and write the final reply to stdout."""
     reply = await session.ask(prompt, on_event=_log_event_stderr)
+    if session.last_persist_error:
+        err_console.print(
+            f"[yellow]Warning: failed to save session: {escape(session.last_persist_error)}[/]"
+        )
     sys.stdout.write(reply)
     if not reply.endswith("\n"):
         sys.stdout.write("\n")
@@ -91,12 +145,16 @@ async def run_headless(session: AgentSession, prompt: str) -> int:
     return 0
 
 
-async def run_repl(session: AgentSession) -> int:
+async def run_repl(session: AgentSession, *, resumed_id: str | None = None) -> int:
     """Run the interactive terminal loop."""
     err_console.print(
         f"[bold cyan]shunya[/] · model=[green]{escape(session.model)}[/] "
         "(Ctrl+C or Ctrl+D to exit)"
     )
+    if resumed_id is not None:
+        count = sum(1 for m in session.messages if m.get("role") != "system")
+        tok = f" · {session.usage.total_tokens} tok" if session.usage.total_tokens else ""
+        err_console.print(f"[dim]resumed {escape(resumed_id)} · {count} messages{tok}[/]")
 
     while True:
         try:
@@ -145,6 +203,10 @@ async def run_repl(session: AgentSession) -> int:
 
         sys.stdout.write("\n")
         sys.stdout.flush()
+        if session.last_persist_error:
+            err_console.print(
+                f"[yellow]Warning: failed to save session: {escape(session.last_persist_error)}[/]"
+            )
         if session.last_turn_usage.total_tokens:
             err_console.print(f"[dim]tokens: {session.last_turn_usage.total_tokens}[/]")
 
@@ -184,6 +246,28 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional cap on agent steps per user turn (default: unlimited).",
     )
+    parser.add_argument(
+        "--no-session",
+        action="store_true",
+        help="Do not save this session to ~/.shunya/sessions/.",
+    )
+    session_grp = parser.add_mutually_exclusive_group()
+    session_grp.add_argument(
+        "-c",
+        "--continue",
+        dest="continue_session",
+        action="store_true",
+        help="Continue the latest session for the current directory.",
+    )
+    session_grp.add_argument(
+        "-r",
+        "--resume",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="SESSION",
+        help="Resume a saved session by ID/path, or pick from recent sessions.",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--tui", action="store_true", help="Force the Textual TUI.")
     mode.add_argument("--repl", action="store_true", help="Force the plain REPL.")
@@ -204,15 +288,50 @@ async def _amain(args: argparse.Namespace) -> int:
     else:
         perm_mode = "ask"
 
+    cwd = Path.cwd()
+    lookup_store = SessionStore()
+    loaded: LoadedSession | None = None
+    try:
+        if args.continue_session:
+            loaded = lookup_store.latest(cwd=cwd)
+            if loaded is None:
+                err_console.print(f"[red]No saved session found for {escape(str(cwd))}.[/]")
+                return 2
+        elif args.resume is not None:
+            if args.resume == "":
+                loaded = _pick_session(lookup_store, cwd)
+                if loaded is None:
+                    return 0
+            else:
+                loaded = lookup_store.load(args.resume)
+    except SessionError as exc:
+        err_console.print(f"[red]Session error: {escape(str(exc))}[/]")
+        return 2
+
+    active_store = None if args.no_session else lookup_store
+
     async with LLMClient(config) as client:
-        session = AgentSession(
-            client=client,
-            model=config.model,
-            cwd=Path.cwd(),
-            tools_enabled=not args.no_tools,
-            permissions=PermissionGate(mode=perm_mode),
-            max_turns=args.max_turns,
-        )
+        if loaded is not None:
+            session = AgentSession.from_loaded(
+                loaded,
+                client=client,
+                model=config.model if args.model is not None else None,
+                cwd=cwd,
+                tools_enabled=not args.no_tools,
+                permissions=PermissionGate(mode=perm_mode),
+                max_turns=args.max_turns,
+                store=active_store,
+            )
+        else:
+            session = AgentSession(
+                client=client,
+                model=config.model,
+                cwd=cwd,
+                tools_enabled=not args.no_tools,
+                permissions=PermissionGate(mode=perm_mode),
+                max_turns=args.max_turns,
+                store=active_store,
+            )
         try:
             if args.prompt is not None:
                 return await run_headless(session, args.prompt)
@@ -228,8 +347,12 @@ async def _amain(args: argparse.Namespace) -> int:
                     session,
                     theme=config.theme,
                     context_window=config.context_window,
+                    resume_tool_meta=loaded.tool_meta if loaded is not None else None,
                 )
-            return await run_repl(session)
+            return await run_repl(
+                session,
+                resumed_id=loaded.id if loaded is not None else None,
+            )
         except APIError as exc:
             err_console.print(f"[red]Error: {escape(str(exc))}[/]")
             return 1
