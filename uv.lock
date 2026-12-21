@@ -156,7 +156,6 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "httpx2" },
-    { name = "platformdirs" },
     { name = "pygments" },
     { name = "rich" },
     { name = "textual" },
@@ -165,7 +164,6 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "httpx2", specifier = ">=2.18.0" },
-    { name = "platformdirs", specifier = ">=4.16.0" },
     { name = "pygments", specifier = ">=2.19.0" },
     { name = "rich", specifier = ">=15.0.0" },
     { name = "textual", specifier = ">=8.2.8" },
