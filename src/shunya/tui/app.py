@@ -6,37 +6,23 @@ import asyncio
 import json
 import os
 import time
-import tomllib
 from collections import deque
-from collections.abc import Callable
-from contextlib import suppress
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from contextlib import suppress
+from typing import Literal
 
-from pygments.token import Token
 from textual import events, work
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
-from textual.css.query import NoMatches
-from textual.highlight import HighlightTheme, highlight
-from textual.theme import Theme
-from textual.timer import Timer
-from textual.widgets import Input, Label, Markdown, Static
-from textual.widgets._markdown import MarkdownBlock, MarkdownFence
+from textual.widgets import Input, Static
 from textual.worker import Worker
-
-if TYPE_CHECKING:
-    from markdown_it.token import Token as MarkdownToken
 
 from shunya.config import (
     DEFAULT_CONTEXT_WINDOW,
     DEFAULT_MODEL,
     DEFAULT_THEME as DEFAULT_THEME_NAME,
-    SHUNYA_HOME,
-    THEMES_DIR,
 )
 from shunya.core.agent import (
     AgentEvent,
@@ -46,7 +32,6 @@ from shunya.core.agent import (
     ToolCallStarted,
 )
 from shunya.core.commands import (
-    CommandSpec,
     match_commands,
     parse_permission_mode,
     parse_slash_command,
@@ -54,6 +39,22 @@ from shunya.core.commands import (
 from shunya.core.permissions import ApprovalDecision, ApprovalRequest
 from shunya.core.sessions import SessionError, SessionStore, ToolReplayMeta
 from shunya.core.tools import ToolResult
+from shunya.tui.format import (
+    context_readout,
+    fmt_elapsed,
+    fmt_elapsed_precise,
+    fmt_tokens,
+    now_str,
+    shimmer,
+    short_cwd,
+)
+from shunya.tui.markdown import ShunyaMarkdown
+from shunya.tui.themes import (
+    DEFAULT_THEME,
+    THEME_VARIABLE_DEFAULTS,
+    discover_themes,
+    theme_from_file,
+)
 from shunya.tui.widgets import (
     ApprovalBar,
     OptionPicker,
@@ -65,376 +66,6 @@ from shunya.tui.widgets import (
 
 FLUSH_INTERVAL = 0.05
 SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-
-# Graphite monochrome: layered neutrals with a single bright ink.
-FG = "#ededf0"
-FG_SECONDARY = "#b9b9c0"
-MUTED = "#6f6f78"
-ACCENT = "#d6d6dd"
-STEEL = "#9a9aa3"
-SAGE = "#b0b0b8"
-ERROR_INK = "#f5f5f8"
-PROMPT_BORDER = "#5c5c66"
-PROMPT_BORDER_ACTIVE = "ansi_default"
-CODE_FG = "#e6e6eb"
-RULE = "#3f3f47"
-QUOTE_RULE = "#4a4a52"
-USER_BG = "#141417"
-ASSISTANT_BG = "#18181b"
-CODE_BG = "#202024"
-INLINE_CODE_BG = "#2a2a2f"
-
-# Custom CSS variables and their defaults. Themes can override these
-# via a `[theme.variables]` table.
-THEME_VARIABLE_DEFAULTS = {
-    "shunya-prompt-border": PROMPT_BORDER,
-    "shunya-prompt-border-active": PROMPT_BORDER_ACTIVE,
-    "shunya-code-fg": CODE_FG,
-    "shunya-rule": RULE,
-    "shunya-quote-rule": QUOTE_RULE,
-    "shunya-user-bg": USER_BG,
-    "shunya-assistant-bg": ASSISTANT_BG,
-    "shunya-code-bg": CODE_BG,
-    "shunya-inline-code-bg": INLINE_CODE_BG,
-}
-
-DEFAULT_THEME = Theme(
-    name="shunya-dark",
-    primary=ACCENT,
-    secondary=STEEL,
-    accent=ACCENT,
-    foreground=FG,
-    background="ansi_default",
-    surface="ansi_default",
-    panel="ansi_default",
-    boost="ansi_default",
-    error=ERROR_INK,
-    success=SAGE,
-    warning=ACCENT,
-    dark=True,
-    ansi=True,
-    variables={
-        "ansi-background": "ansi_default",
-        "ansi-foreground": "ansi_default",
-        "text-muted": MUTED,
-        "text-secondary": FG_SECONDARY,
-        "scrollbar": "#2c2c31",
-        "scrollbar-hover": "#46464d",
-        "scrollbar-active": "#5f5f68",
-        "scrollbar-background": "ansi_default",
-        "markdown-h1-color": FG,
-        "markdown-h1-text-style": "bold",
-        "markdown-h2-color": FG,
-        "markdown-h2-text-style": "bold",
-        "markdown-h3-color": FG_SECONDARY,
-        "markdown-h3-text-style": "bold",
-        "markdown-h4-color": FG_SECONDARY,
-        "markdown-h4-text-style": "bold",
-        "markdown-h5-color": MUTED,
-        "markdown-h5-text-style": "bold",
-        "markdown-h6-color": MUTED,
-        "markdown-h6-text-style": "",
-        **THEME_VARIABLE_DEFAULTS,
-    },
-)
-
-THEME_KEYS = {
-    "primary",
-    "secondary",
-    "warning",
-    "error",
-    "success",
-    "accent",
-    "foreground",
-    "background",
-    "surface",
-    "panel",
-    "boost",
-    "dark",
-}
-
-
-class ShunyaHighlightTheme(HighlightTheme):
-    """Quiet, desaturated syntax highlighting derived from the active theme."""
-
-    STYLES = {
-        Token.Comment: "$text-muted italic",
-        Token.Error: "$text-error on $error-muted",
-        Token.Generic.Strong: "bold",
-        Token.Generic.Emph: "italic",
-        Token.Generic.Error: "$text-error on $error-muted",
-        Token.Generic.Heading: "$text bold",
-        Token.Generic.Subheading: "$text",
-        Token.Keyword: "$text-primary bold",
-        Token.Keyword.Constant: "$text-primary bold",
-        Token.Keyword.Namespace: "$text-primary bold",
-        Token.Keyword.Type: "$text-secondary",
-        Token.Literal.Number: "$text-warning",
-        Token.Literal.String: "$text-success",
-        Token.Literal.String.Backtick: "$text-muted",
-        Token.Literal.String.Doc: "$text-muted italic",
-        Token.Literal.String.Double: "$text-success",
-        Token.Literal.String.Interpol: "$text-primary",
-        Token.Name: "$text",
-        Token.Name.Attribute: "$text-secondary",
-        Token.Name.Builtin: "$text-secondary",
-        Token.Name.Builtin.Pseudo: "$text-muted italic",
-        Token.Name.Class: "$text bold",
-        Token.Name.Constant: "$text-warning",
-        Token.Name.Decorator: "$text-primary",
-        Token.Name.Function: "$text-secondary",
-        Token.Name.Function.Magic: "$text-secondary",
-        Token.Name.Tag: "$text-primary",
-        Token.Name.Variable: "$text",
-        Token.Operator: "$text-muted",
-        Token.Operator.Word: "$text-primary",
-        Token.Punctuation: "$text-muted",
-        Token.Whitespace: "",
-    }
-
-
-class _CodeCopyButton(Static):
-    """Subtle click-to-copy action in a code block header."""
-
-    def __init__(self, code_getter: Callable[[], str]) -> None:
-        super().__init__("copy", classes="code-copy")
-        self._code_getter = code_getter
-        self._reset_timer: Timer | None = None
-
-    def on_click(self, event: events.Click) -> None:
-        event.stop()
-        self.app.copy_to_clipboard(self._code_getter())
-        self.update("copied")
-        self.add_class("copied")
-        if self._reset_timer is not None:
-            self._reset_timer.stop()
-        self._reset_timer = self.set_timer(1.4, self._restore)
-
-    def _restore(self) -> None:
-        self.update("copy")
-        self.remove_class("copied")
-        self._reset_timer = None
-
-
-class ShunyaCodeBlock(MarkdownFence):
-    """Tonal code slab with a hairline header and copy action."""
-
-    DEFAULT_CSS = """
-    ShunyaCodeBlock {
-        padding: 0;
-        margin: 1 0;
-        overflow: hidden hidden;
-        width: 1fr;
-        height: auto;
-        background: $shunya-code-bg;
-        border: solid $shunya-rule;
-        color: $foreground;
-    }
-
-    ShunyaCodeBlock > .code-header {
-        height: 2;
-        width: 100%;
-        padding: 0 2;
-        background: transparent;
-        border-bottom: solid $shunya-rule;
-    }
-
-    ShunyaCodeBlock > .code-header > .code-lang {
-        width: 1fr;
-        height: 1;
-        color: $text-muted;
-    }
-
-    ShunyaCodeBlock > .code-header > .code-copy {
-        width: auto;
-        height: 1;
-        color: $text-muted;
-        transition: color 0.15s in_out_cubic;
-    }
-
-    ShunyaCodeBlock > .code-header > .code-copy:hover {
-        color: $foreground;
-    }
-
-    ShunyaCodeBlock > .code-header > .code-copy.copied {
-        color: $success;
-    }
-
-    ShunyaCodeBlock > .code-scroll {
-        width: 100%;
-        height: auto;
-        overflow-x: auto;
-        overflow-y: hidden;
-        scrollbar-size-horizontal: 0;
-        scrollbar-size-vertical: 0;
-    }
-
-    ShunyaCodeBlock > .code-scroll > #code-content {
-        padding: 1 2;
-        width: auto;
-        min-width: 100%;
-        color: $foreground;
-    }
-    """
-
-    @property
-    def allow_horizontal_scroll(self) -> bool:
-        return False
-
-    @classmethod
-    def highlight(
-        cls, code: str, language: str, ansi: bool = False, dark: bool = False
-    ) -> Content:
-        if ansi:
-            if dark:
-                from textual.highlight import ANSIDarkHighlightTheme as ThemeCls
-            else:
-                from textual.highlight import ANSILightHighlightTheme as ThemeCls
-            return highlight(code, language=language or None, theme=ThemeCls)
-        return highlight(code, language=language or None, theme=ShunyaHighlightTheme)
-
-    def _header_label(self) -> str:
-        label = self.lexer.strip().lower() if self.lexer else ""
-        return label or "text"
-
-    def _copy_context(self, block: MarkdownBlock) -> None:
-        super()._copy_context(block)
-        if isinstance(block, ShunyaCodeBlock):
-            with suppress(NoMatches):
-                self.query_one(".code-lang", Label).update(self._header_label())
-
-    def compose(self) -> ComposeResult:
-        with Horizontal(classes="code-header"):
-            yield Label(self._header_label(), classes="code-lang")
-            yield _CodeCopyButton(lambda: self.code)
-        with Horizontal(classes="code-scroll"):
-            yield Label(self._highlighted_code, id="code-content", expand=True)
-
-
-class ShunyaMarkdown(Markdown):
-    """Markdown renderer using ShunyaCodeBlock for fenced and indented code."""
-
-    BLOCKS = {
-        **Markdown.BLOCKS,
-        "fence": ShunyaCodeBlock,
-        "code_block": ShunyaCodeBlock,
-    }
-
-
-def _theme_from_file(path: Path) -> Theme | None:
-    """Load a Theme from a TOML file, or return None if it can't be parsed."""
-    try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError):
-        return None
-
-    section = data.get("theme", data)
-    if not isinstance(section, dict):
-        return None
-
-    name = section.get("name") or path.stem
-    kwargs = {key: section[key] for key in THEME_KEYS if key in section}
-    variables = section.get("variables", {})
-    if not isinstance(variables, dict):
-        variables = {}
-    try:
-        theme = Theme(name=str(name), variables=variables, **kwargs)
-        theme.to_color_system()
-    except Exception:  # noqa: BLE001 - ignore malformed user themes
-        return None
-    return theme
-
-
-def _discover_themes() -> dict[str, Theme]:
-    """Load custom themes from ~/.shunya/themes/*.toml and ~/.shunya/theme.toml."""
-    themes: dict[str, Theme] = {}
-    if THEMES_DIR.is_dir():
-        for path in sorted(THEMES_DIR.glob("*.toml")):
-            theme = _theme_from_file(path)
-            if theme is not None:
-                themes[theme.name] = theme
-
-    single = SHUNYA_HOME / "theme.toml"
-    if single.is_file():
-        theme = _theme_from_file(single)
-        if theme is not None:
-            themes[theme.name] = theme
-    return themes
-
-
-def _now_str() -> str:
-    return datetime.now().strftime("%H:%M")
-
-
-def _short_cwd(path: Path | None = None) -> str:
-    cwd = str(path.resolve()) if path is not None else os.getcwd()
-    home = os.path.expanduser("~")
-    if cwd == home:
-        return "~"
-    if cwd.startswith(home + os.sep):
-        return "~" + cwd[len(home) :]
-    return cwd
-
-
-def _shimmer(text: str, phase: int, highlight_style: str, base_style: str) -> Content:
-    """Return text with a quiet moving highlight for the thinking state."""
-    window = 3
-    span = len(text) + window
-    pos = phase % span - window
-    parts: list[tuple[str, str]] = []
-    for i, ch in enumerate(text):
-        style = highlight_style if pos <= i < pos + window else base_style
-        parts.append((ch, style))
-    return Content.assemble(*parts)
-
-
-def _fmt_elapsed(seconds: float) -> str:
-    total = int(seconds)
-    if total < 60:
-        return f"{total}s"
-    return f"{total // 60}m {total % 60}s"
-
-
-def _fmt_elapsed_precise(seconds: float) -> str:
-    if seconds < 0.1:
-        return "<0.1s"
-    if seconds < 60:
-        return f"{seconds:.1f}s"
-    total = int(seconds)
-    return f"{total // 60}m {total % 60}s"
-
-
-def _fmt_tokens(n: int) -> str:
-    if n >= 999_500:
-        return f"{n / 1_000_000:.1f}".rstrip("0").rstrip(".") + "m"
-    if n >= 1_000:
-        return f"{n / 1_000:.1f}".rstrip("0").rstrip(".") + "k"
-    return str(n)
-
-
-def _context_ratio(used: int, window: int) -> float:
-    return min(1.0, used / window) if window > 0 else 0.0
-
-
-def _context_accent(ratio: float) -> str:
-    if ratio >= 0.9:
-        return "$error"
-    if ratio >= 0.7:
-        return "$warning"
-    return "$primary"
-
-
-def _context_readout(used: int, window: int) -> Content:
-    """Minimal tabular context usage readout."""
-    ratio = _context_ratio(used, window)
-    pct = int(round(ratio * 100))
-    if used <= 0:
-        return Content.assemble((f"0 / {_fmt_tokens(window)}", "$text-muted"))
-    return Content.assemble(
-        (_fmt_tokens(used), "$foreground"),
-        (f" / {_fmt_tokens(window)}", "$text-muted"),
-        (f"  {pct}%", _context_accent(ratio)),
-    )
 
 
 @dataclass
@@ -470,335 +101,7 @@ class ShunyaApp(App[None]):
     TITLE = "shunya"
     SUB_TITLE = "coding agent harness"
 
-    CSS = """
-    Screen {
-        layout: vertical;
-        align-horizontal: center;
-        background: $background;
-    }
-
-    #shell {
-        width: 100%;
-        height: 100%;
-        padding: 0;
-        layout: vertical;
-        background: $background;
-    }
-
-    /* ── Conversation box ────────────────────────────────────── */
-    #chat-panel {
-        width: 100%;
-        height: 1fr;
-        layout: vertical;
-        background: $panel;
-        border: solid $shunya-prompt-border;
-    }
-
-    #chat-header {
-        height: 2;
-        width: 100%;
-        padding: 0 2;
-        align-vertical: middle;
-        background: transparent;
-        border-bottom: solid $shunya-rule;
-    }
-
-    #header-workspace {
-        width: 1fr;
-        height: 1;
-    }
-
-    #header-context {
-        width: auto;
-        height: 1;
-    }
-
-    /* ── Transcript ──────────────────────────────────────────── */
-    #transcript {
-        height: 1fr;
-        padding: 1 2;
-        scrollbar-size-vertical: 1;
-        scrollbar-background: transparent;
-        scrollbar-color: $foreground 15%;
-        scrollbar-color-hover: $foreground 30%;
-        scrollbar-color-active: $foreground 60%;
-    }
-
-    .user-message {
-        height: auto;
-        margin: 1 0 0 0;
-        padding: 1 2;
-        background: $shunya-user-bg;
-    }
-
-    .user-text {
-        width: 1fr;
-        height: auto;
-        color: $foreground;
-    }
-
-    .timestamp {
-        width: auto;
-        height: auto;
-        color: $text-muted;
-        margin: 0 0 0 2;
-    }
-
-    .assistant-message {
-        height: auto;
-        margin: 1 0 0 0;
-        padding: 1 2;
-        background: $shunya-assistant-bg;
-    }
-
-    .assistant-row {
-        height: auto;
-        width: 100%;
-    }
-
-    .assistant-gutter {
-        width: 3;
-        height: 1;
-        color: $text-muted;
-    }
-
-    .assistant-content {
-        width: 1fr;
-        height: auto;
-    }
-
-    .assistant-stream {
-        width: 1fr;
-        height: auto;
-    }
-
-    .thought {
-        width: 1fr;
-        height: 1;
-        color: $text-muted;
-    }
-
-    .assistant-body {
-        height: auto;
-        padding: 0;
-        background: transparent;
-        color: $foreground 92%;
-    }
-
-    .turn-notice {
-        width: 1fr;
-        height: auto;
-        margin: 1 0 0 0;
-        color: $warning;
-    }
-
-    .system-notice {
-        height: auto;
-        margin: 1 0 0 0;
-        padding: 1 2;
-        background: transparent;
-        border-left: solid $shunya-rule;
-        color: $text-muted;
-    }
-
-    .assistant-meta {
-        width: 100%;
-        height: 1;
-        margin: 1 0 0 0;
-        color: $text-muted;
-    }
-
-    .error-message {
-        height: auto;
-        margin: 1 0 0 0;
-        padding: 1 2 1 0;
-        background: $error 8%;
-        border-left: solid $error;
-    }
-
-    .error-glyph {
-        width: 2;
-        height: 1;
-        color: $error;
-    }
-
-    .error-text {
-        width: 1fr;
-        height: auto;
-        color: $error;
-    }
-
-    .hidden {
-        display: none;
-    }
-
-    /* ── Markdown ────────────────────────────────────────────── */
-    ShunyaMarkdown {
-        color: $foreground 90%;
-        padding: 0;
-        background: transparent;
-    }
-
-    ShunyaMarkdown MarkdownHeader {
-        margin: 1 0 1 0;
-    }
-
-    ShunyaMarkdown MarkdownH1 {
-        content-align: left top;
-        text-style: bold;
-        border-bottom: solid $shunya-rule;
-    }
-
-    ShunyaMarkdown MarkdownH2 {
-        content-align: left top;
-        margin: 1 0 0 0;
-        text-style: bold;
-        color: $foreground;
-    }
-
-    ShunyaMarkdown MarkdownH3 {
-        content-align: left top;
-        margin: 1 0 0 0;
-        text-style: bold;
-        color: $foreground 85%;
-    }
-
-    ShunyaMarkdown > MarkdownParagraph {
-        margin: 0 0 1 0;
-    }
-
-    ShunyaMarkdown MarkdownListItem MarkdownParagraph {
-        margin: 0;
-    }
-
-    ShunyaMarkdown MarkdownBulletList {
-        margin: 0 0 1 0;
-    }
-
-    ShunyaMarkdown MarkdownBullet {
-        color: $text-muted;
-    }
-
-    ShunyaMarkdown MarkdownBlockQuote {
-        background: transparent;
-        color: $text-muted;
-        border-left: solid $shunya-quote-rule;
-        margin: 1 0;
-        padding: 0 2;
-    }
-
-    ShunyaMarkdown MarkdownBlockQuote MarkdownParagraph {
-        margin: 0;
-    }
-
-    ShunyaMarkdown MarkdownHorizontalRule {
-        width: 100%;
-        height: 1;
-        padding-top: 0;
-        margin: 1 0;
-        border-bottom: solid $shunya-rule;
-    }
-
-    ShunyaMarkdown MarkdownBlock:dark > .code_inline {
-        background: $shunya-inline-code-bg;
-        color: $shunya-code-fg;
-    }
-
-    ShunyaMarkdown MarkdownBlock:light > .code_inline {
-        background: $foreground 7%;
-        color: $primary;
-    }
-
-    ShunyaMarkdown MarkdownTable {
-        width: 1fr;
-        margin: 1 0;
-        border: none;
-        background: $shunya-assistant-bg;
-    }
-
-    ShunyaMarkdown MarkdownTableContent {
-        keyline: thin $shunya-rule;
-    }
-
-    ShunyaMarkdown MarkdownTableContent > .header {
-        color: $text-secondary;
-    }
-
-    /* ── Turn status ─────────────────────────────────────────── */
-    #turn-status {
-        height: 2;
-        padding: 0 2;
-        margin: 0;
-        align-vertical: middle;
-        display: none;
-        border-top: solid $shunya-rule;
-    }
-
-    #turn-left {
-        width: 1fr;
-        height: 1;
-    }
-
-    #turn-right {
-        width: auto;
-        height: 1;
-    }
-
-    /* ── Input box ───────────────────────────────────────────── */
-    #input-panel {
-        width: 100%;
-        height: 3;
-        margin: 1 0 0 0;
-        padding: 0 2;
-        align-vertical: middle;
-        background: $panel;
-        border: solid $shunya-prompt-border;
-        border-subtitle-color: $text-muted;
-        border-subtitle-align: right;
-        transition: border 0.15s in_out_cubic;
-    }
-
-    #input-panel:focus-within {
-        background: $panel;
-        border: solid $shunya-prompt-border-active;
-    }
-
-    Screen.theme-native-accent #input-panel {
-        border: solid $shunya-prompt-border;
-    }
-
-    Screen.theme-native-accent #input-panel:focus-within {
-        border: solid $primary;
-    }
-
-    #input-panel.busy {
-        background: $panel;
-        border: solid $shunya-prompt-border;
-    }
-
-    #prompt {
-        width: 1fr;
-        height: 1;
-        border: none;
-        padding: 0;
-        background: transparent;
-        color: $foreground;
-    }
-
-    #prompt > .input--cursor {
-        background: $foreground 80%;
-        color: $background;
-    }
-
-    /* ── Narrow terminals ────────────────────────────────────── */
-    Screen.narrow #header-workspace {
-        display: none;
-    }
-
-    Screen.narrow .timestamp {
-        display: none;
-    }
-    """
+    CSS_PATH = "app.tcss"
 
     BINDINGS = [
         ("ctrl+c", "cancel_or_quit", "Cancel"),
@@ -854,7 +157,7 @@ class ShunyaApp(App[None]):
         return dict(THEME_VARIABLE_DEFAULTS)
 
     def _header_workspace_label(self) -> Content:
-        return Content.assemble((_short_cwd(self.session.cwd), "$text-muted"))
+        return Content.assemble((short_cwd(self.session.cwd), "$text-muted"))
 
     def _sync_theme_accent_class(self) -> None:
         theme = self.current_theme
@@ -893,14 +196,14 @@ class ShunyaApp(App[None]):
     async def on_mount(self) -> None:
         self.register_theme(DEFAULT_THEME)
         self._shunya_themes = [DEFAULT_THEME.name]
-        for theme in _discover_themes().values():
+        for theme in discover_themes().values():
             self.register_theme(theme)
             if theme.name not in self._shunya_themes:
                 self._shunya_themes.append(theme.name)
 
         requested = self._requested_theme
         if requested.endswith(".toml") or os.sep in requested:
-            theme = _theme_from_file(Path(requested).expanduser())
+            theme = theme_from_file(Path(requested).expanduser())
             if theme is not None:
                 self.register_theme(theme)
                 if theme.name not in self._shunya_themes:
@@ -1454,14 +757,14 @@ class ShunyaApp(App[None]):
         await transcript.mount(
             Horizontal(
                 Static(prompt, markup=False, classes="user-text"),
-                Static(_now_str(), classes="timestamp"),
+                Static(now_str(), classes="timestamp"),
                 classes="user-message",
             )
         )
 
         gutter = Static("◌", classes="assistant-gutter")
         thought = Static(
-            _shimmer("thinking…", 0, "$primary", "$text-muted"),
+            shimmer("thinking…", 0, "$primary", "$text-muted"),
             classes="thought",
         )
         body = ShunyaMarkdown("", classes="assistant-body hidden")
@@ -1654,10 +957,10 @@ class ShunyaApp(App[None]):
             elapsed = time.monotonic() - turn.start
             turn.widgets.thought.add_class("hidden")
             turn.widgets.gutter.update(" ")
-            parts = [_fmt_elapsed_precise(elapsed)]
+            parts = [fmt_elapsed_precise(elapsed)]
             out_tok = self.session.last_turn_usage.completion_tokens
             if out_tok > 0:
-                parts.append(f"{_fmt_tokens(out_tok)} tok")
+                parts.append(f"{fmt_tokens(out_tok)} tok")
             turn.widgets.meta.update(Content.assemble(("  ·  ".join(parts), "$text-muted")))
             turn.widgets.meta.remove_class("hidden")
             self._scroll_to_bottom()
@@ -1741,7 +1044,7 @@ class ShunyaApp(App[None]):
         step_est_tokens = len(turn.step_text) // 4
         if turn.first_token is None and not turn.widgets.tool_cards:
             turn.widgets.thought.update(
-                _shimmer("thinking…", self._spinner_index, "$primary", "$text-muted")
+                shimmer("thinking…", self._spinner_index, "$primary", "$text-muted")
             )
         phase = turn.phase
 
@@ -1749,9 +1052,9 @@ class ShunyaApp(App[None]):
             Content.assemble((f"{frame} ", "$primary"), (phase, "$text-muted"))
         )
 
-        right_parts: list[tuple[str, str]] = [(_fmt_elapsed(elapsed), "$text-muted")]
+        right_parts: list[tuple[str, str]] = [(fmt_elapsed(elapsed), "$text-muted")]
         if turn_est_tokens > 0:
-            right_parts.append((f"  {_fmt_tokens(turn_est_tokens)} tok", "$text-muted"))
+            right_parts.append((f"  {fmt_tokens(turn_est_tokens)} tok", "$text-muted"))
         right_parts.append(("   esc stop", "$text-muted"))
         self.query_one("#turn-right", Static).update(Content.assemble(*right_parts))
 
@@ -1761,7 +1064,7 @@ class ShunyaApp(App[None]):
         last = self.session.last_usage
         used = last.prompt_tokens + last.completion_tokens + extra
         self.query_one("#header-context", Static).update(
-            _context_readout(used=used, window=self._context_window)
+            context_readout(used=used, window=self._context_window)
         )
 
     def _scroll_to_bottom(self, *, force: bool = False) -> None:
