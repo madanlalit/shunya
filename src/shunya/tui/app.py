@@ -6,6 +6,7 @@ import asyncio
 import os
 import time
 import tomllib
+from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -13,7 +14,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from platformdirs import user_config_dir
 from pygments.token import Token
 from textual import events, work
 from textual.app import App, ComposeResult
@@ -30,11 +30,24 @@ from textual.worker import Worker
 if TYPE_CHECKING:
     from markdown_it.token import Token as MarkdownToken
 
-    from shunya.cli import AgentSession
+from shunya.config import (
+    DEFAULT_CONTEXT_WINDOW,
+    DEFAULT_THEME as DEFAULT_THEME_NAME,
+    SHUNYA_HOME,
+    THEMES_DIR,
+)
+from shunya.core.agent import (
+    AgentEvent,
+    AgentSession,
+    MaxTurnsReached,
+    ToolCallFinished,
+    ToolCallStarted,
+)
+from shunya.core.permissions import ApprovalDecision, ApprovalRequest
+from shunya.tui.widgets import ApprovalBar, ToolCallCard
 
 FLUSH_INTERVAL = 0.05
 SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-DEFAULT_CONTEXT_WINDOW = 128_000
 
 # Graphite monochrome: layered neutrals with a single bright ink.
 FG = "#ededf0"
@@ -316,23 +329,15 @@ def _theme_from_file(path: Path) -> Theme | None:
 
 
 def _discover_themes() -> dict[str, Theme]:
-    """Load custom themes from the config dir, SHUNYA_THEME_DIR, and theme.toml."""
+    """Load custom themes from ~/.shunya/themes/*.toml and ~/.shunya/theme.toml."""
     themes: dict[str, Theme] = {}
-    config_dir = Path(user_config_dir("shunya"))
-    dirs = [config_dir / "themes"]
-    env_dir = os.getenv("SHUNYA_THEME_DIR")
-    if env_dir:
-        dirs.append(Path(env_dir).expanduser())
-
-    for directory in dirs:
-        if not directory.is_dir():
-            continue
-        for path in sorted(directory.glob("*.toml")):
+    if THEMES_DIR.is_dir():
+        for path in sorted(THEMES_DIR.glob("*.toml")):
             theme = _theme_from_file(path)
             if theme is not None:
                 themes[theme.name] = theme
 
-    single = config_dir / "theme.toml"
+    single = SHUNYA_HOME / "theme.toml"
     if single.is_file():
         theme = _theme_from_file(single)
         if theme is not None:
@@ -344,8 +349,8 @@ def _now_str() -> str:
     return datetime.now().strftime("%H:%M")
 
 
-def _short_cwd() -> str:
-    cwd = os.getcwd()
+def _short_cwd(path: Path | None = None) -> str:
+    cwd = str(path.resolve()) if path is not None else os.getcwd()
     home = os.path.expanduser("~")
     if cwd == home:
         return "~"
@@ -390,17 +395,6 @@ def _fmt_tokens(n: int) -> str:
     return str(n)
 
 
-def _context_window() -> int:
-    raw = os.getenv("SHUNYA_CONTEXT_WINDOW", "").strip()
-    if not raw:
-        return DEFAULT_CONTEXT_WINDOW
-    try:
-        value = int(raw)
-    except ValueError:
-        return DEFAULT_CONTEXT_WINDOW
-    return value if value > 0 else DEFAULT_CONTEXT_WINDOW
-
-
 def _context_ratio(used: int, window: int) -> float:
     return min(1.0, used / window) if window > 0 else 0.0
 
@@ -432,9 +426,12 @@ class _TurnWidgets:
 
     container: Vertical
     gutter: Static
-    body: ShunyaMarkdown
+    stream: Vertical
+    body: ShunyaMarkdown | None
     thought: Static
     meta: Static
+    tool_cards: list[ToolCallCard] = field(default_factory=list)
+    active_cards: dict[str, deque[ToolCallCard]] = field(default_factory=dict)
 
 
 @dataclass
@@ -444,7 +441,9 @@ class _Turn:
     widgets: _TurnWidgets
     start: float
     first_token: float | None = None
-    text: str = ""
+    phase: str = "thinking"
+    step_text: str = ""
+    total_text: str = ""
     buffer: list[str] = field(default_factory=list)
 
 
@@ -551,6 +550,11 @@ class ShunyaApp(App[None]):
         height: auto;
     }
 
+    .assistant-stream {
+        width: 1fr;
+        height: auto;
+    }
+
     .thought {
         width: 1fr;
         height: 1;
@@ -562,6 +566,13 @@ class ShunyaApp(App[None]):
         padding: 0;
         background: transparent;
         color: $foreground 92%;
+    }
+
+    .turn-notice {
+        width: 1fr;
+        height: auto;
+        margin: 1 0 0 0;
+        color: $warning;
     }
 
     .assistant-meta {
@@ -770,13 +781,25 @@ class ShunyaApp(App[None]):
         ("ctrl+q", "quit", "Quit"),
     ]
 
-    def __init__(self, session: AgentSession) -> None:
+    def __init__(
+        self,
+        session: AgentSession,
+        *,
+        theme: str = DEFAULT_THEME_NAME,
+        context_window: int = DEFAULT_CONTEXT_WINDOW,
+    ) -> None:
         super().__init__()
         self.session = session
         self._turn: _Turn | None = None
         self._worker: Worker[None] | None = None
+        self._approval_future: asyncio.Future[ApprovalDecision] | None = None
+        self._event_queue: deque[AgentEvent] = deque()
+        self._event_lock = asyncio.Lock()
+        self._flush_lock = asyncio.Lock()
+        self._draining_events = False
         self._spinner_index = 0
-        self._context_window = _context_window()
+        self._requested_theme = theme
+        self._context_window = context_window
         self._history: list[str] = []
         self._history_index: int | None = None
         self._history_draft = ""
@@ -789,7 +812,7 @@ class ShunyaApp(App[None]):
         return dict(THEME_VARIABLE_DEFAULTS)
 
     def _header_workspace_label(self) -> Content:
-        return Content.assemble((_short_cwd(), "$text-muted"))
+        return Content.assemble((_short_cwd(self.session.cwd), "$text-muted"))
 
     def _sync_theme_accent_class(self) -> None:
         theme = self.current_theme
@@ -818,6 +841,7 @@ class ShunyaApp(App[None]):
                 with Horizontal(id="turn-status"):
                     yield Static(id="turn-left")
                     yield Static(id="turn-right")
+            yield ApprovalBar(id="approval-bar", classes="hidden")
             with Horizontal(id="input-panel"):
                 yield Input(id="prompt")
 
@@ -826,7 +850,7 @@ class ShunyaApp(App[None]):
         for theme in _discover_themes().values():
             self.register_theme(theme)
 
-        requested = os.getenv("SHUNYA_THEME", DEFAULT_THEME.name)
+        requested = self._requested_theme
         if requested.endswith(".toml") or os.sep in requested:
             theme = _theme_from_file(Path(requested).expanduser())
             if theme is not None:
@@ -851,6 +875,22 @@ class ShunyaApp(App[None]):
             self._render_chrome()
 
     def on_key(self, event: events.Key) -> None:
+        if self._approval_future is not None and not self._approval_future.done():
+            key = event.key
+            if key == "y":
+                self._resolve_approval("allow_once")
+                event.stop()
+                event.prevent_default()
+            elif key == "a":
+                self._resolve_approval("allow_session")
+                event.stop()
+                event.prevent_default()
+            elif key in ("n", "escape"):
+                self._resolve_approval("deny")
+                event.stop()
+                event.prevent_default()
+            return
+
         if self._busy or not self._history:
             return
         prompt_input = self.query_one("#prompt", Input)
@@ -912,11 +952,12 @@ class ShunyaApp(App[None]):
             classes="thought",
         )
         body = ShunyaMarkdown("", classes="assistant-body hidden")
+        stream = Vertical(body, classes="assistant-stream")
         meta = Static("", classes="assistant-meta hidden")
         container = Vertical(
             Horizontal(
                 gutter,
-                Vertical(thought, body, meta, classes="assistant-content"),
+                Vertical(thought, stream, meta, classes="assistant-content"),
                 classes="assistant-row",
             ),
             classes="assistant-message",
@@ -927,6 +968,7 @@ class ShunyaApp(App[None]):
             widgets=_TurnWidgets(
                 container=container,
                 gutter=gutter,
+                stream=stream,
                 body=body,
                 thought=thought,
                 meta=meta,
@@ -934,7 +976,7 @@ class ShunyaApp(App[None]):
             start=time.monotonic(),
         )
         self._show_turn_status(True)
-        self._scroll_to_bottom()
+        self._scroll_to_bottom(force=True)
         self._update_context_usage()
 
         self._worker = self._run_turn(prompt)
@@ -942,14 +984,19 @@ class ShunyaApp(App[None]):
     @work(exclusive=True, group="chat")
     async def _run_turn(self, prompt: str) -> None:
         try:
-            await self.session.ask(prompt, on_delta=self._on_delta)
+            await self.session.ask(
+                prompt,
+                on_delta=self._on_delta,
+                on_event=self._on_agent_event,
+                confirm_command=self._confirm_command,
+            )
         except asyncio.CancelledError:
             await self._cancel_turn()
             raise
         except Exception as exc:  # noqa: BLE001 - surface any failure in the UI
             await self._fail_turn(str(exc))
         else:
-            self._finish_turn()
+            await self._finish_turn()
 
     def _on_delta(self, chunk: str) -> None:
         # Runs on the event loop; the interval timer flushes the buffer.
@@ -960,72 +1007,205 @@ class ShunyaApp(App[None]):
             turn.first_token = time.monotonic()
             turn.widgets.thought.add_class("hidden")
             turn.widgets.gutter.update("·")
-            turn.widgets.body.remove_class("hidden")
+        turn.phase = "writing"
         turn.buffer.append(chunk)
 
-    def _flush_stream(self) -> None:
-        turn = self._turn
-        if turn is None or not turn.buffer:
-            return
-        turn.text += "".join(turn.buffer)
-        turn.buffer.clear()
-        turn.widgets.body.update(turn.text)
-        self._scroll_to_bottom()
+    def _on_agent_event(self, event: AgentEvent) -> None:
+        self._event_queue.append(event)
+        if not self._draining_events:
+            self._draining_events = True
+            self.call_later(self._drain_events)
 
-    def _finish_turn(self) -> None:
+    async def _drain_events(self) -> None:
+        async with self._event_lock:
+            try:
+                while self._event_queue:
+                    event = self._event_queue.popleft()
+                    if isinstance(event, ToolCallStarted):
+                        await self._handle_tool_started(event)
+                    elif isinstance(event, ToolCallFinished):
+                        await self._handle_tool_finished(event)
+                    elif isinstance(event, MaxTurnsReached):
+                        await self._handle_max_turns(event)
+            finally:
+                self._draining_events = False
+
+    async def _handle_tool_started(self, event: ToolCallStarted) -> None:
         turn = self._turn
         if turn is None:
             return
-        self._flush_stream()
-        elapsed = time.monotonic() - turn.start
+        await self._flush_stream()
         turn.widgets.thought.add_class("hidden")
-        turn.widgets.gutter.update(" ")
-        parts = [_fmt_elapsed_precise(elapsed)]
-        out_tok = self.session.last_usage.completion_tokens
-        if out_tok > 0:
-            parts.append(f"{_fmt_tokens(out_tok)} tok")
-        turn.widgets.meta.update(Content.assemble(("  ·  ".join(parts), "$text-muted")))
-        turn.widgets.meta.remove_class("hidden")
-        self._reset_turn_state()
-        self._update_context_usage()
+        turn.widgets.gutter.update("·")
+        turn.widgets.body = None
+        turn.step_text = ""
+        turn.phase = "running bash"
+        card = ToolCallCard(event.command)
+        turn.widgets.tool_cards.append(card)
+        turn.widgets.active_cards.setdefault(event.call_id, deque()).append(card)
+        await turn.widgets.stream.mount(card)
         self._scroll_to_bottom()
 
-    async def _cancel_turn(self) -> None:
+    async def _handle_tool_finished(self, event: ToolCallFinished) -> None:
         turn = self._turn
         if turn is None:
             return
-        self._flush_stream()
-        if not turn.text:
-            await turn.widgets.container.remove()
+        await self._flush_stream()
+        turn.widgets.thought.add_class("hidden")
+        turn.widgets.gutter.update("·")
+        pending = turn.widgets.active_cards.get(event.call_id)
+        if pending:
+            card = pending.popleft()
+            if not pending:
+                del turn.widgets.active_cards[event.call_id]
         else:
-            turn.widgets.thought.add_class("hidden")
-            turn.widgets.gutter.update(" ")
-            turn.widgets.meta.update(Content.assemble(("cancelled", "$text-muted")))
-            turn.widgets.meta.remove_class("hidden")
-        self._reset_turn_state()
+            turn.widgets.body = None
+            turn.step_text = ""
+            card = ToolCallCard(event.command)
+            turn.widgets.tool_cards.append(card)
+            await turn.widgets.stream.mount(card)
+        card.finish(event.result, event.duration_s)
+        turn.phase = "thinking"
         self._update_context_usage()
         self._scroll_to_bottom()
 
-    async def _fail_turn(self, error: str) -> None:
+    async def _handle_max_turns(self, event: MaxTurnsReached) -> None:
         turn = self._turn
         if turn is None:
             return
-        self._flush_stream()
-        await turn.widgets.container.remove()
-        await self.query_one("#transcript", VerticalScroll).mount(
-            Horizontal(
-                Static("×", classes="error-glyph"),
-                Static(error, markup=False, classes="error-text"),
-                classes="error-message",
+        await self._flush_stream()
+        await turn.widgets.stream.mount(
+            Static(
+                f"Reached max turns ({event.limit}).",
+                markup=False,
+                classes="turn-notice",
             )
         )
-        self._reset_turn_state()
-        self._update_context_usage()
         self._scroll_to_bottom()
+
+    async def _confirm_command(self, req: ApprovalRequest) -> ApprovalDecision:
+        turn = self._turn
+        if turn is not None:
+            await self._flush_stream()
+            turn.phase = "waiting for approval"
+        bar = self.query_one("#approval-bar", ApprovalBar)
+        bar.show_request(req)
+        self._scroll_to_bottom(force=True)
+        future: asyncio.Future[ApprovalDecision] = (
+            asyncio.get_running_loop().create_future()
+        )
+        self._approval_future = future
+        try:
+            return await future
+        finally:
+            if self._approval_future is future:
+                self._approval_future = None
+            bar.hide()
+            if turn is not None and turn.phase == "waiting for approval":
+                turn.phase = "thinking"
+
+    def _resolve_approval(self, decision: ApprovalDecision) -> None:
+        future = self._approval_future
+        if future is not None and not future.done():
+            future.set_result(decision)
+
+    def on_approval_bar_resolved(self, event: ApprovalBar.Resolved) -> None:
+        self._resolve_approval(event.decision)
+
+    async def _flush_stream(self) -> None:
+        async with self._flush_lock:
+            turn = self._turn
+            if turn is None or not turn.buffer:
+                return
+            chunk = "".join(turn.buffer)
+            turn.buffer.clear()
+            turn.step_text += chunk
+            turn.total_text += chunk
+            body = turn.widgets.body
+            if body is None:
+                body = ShunyaMarkdown(turn.step_text, classes="assistant-body")
+                turn.widgets.body = body
+                await turn.widgets.stream.mount(body)
+            else:
+                body.remove_class("hidden")
+                body.update(turn.step_text)
+            self._scroll_to_bottom()
+
+    async def _finish_turn(self) -> None:
+        try:
+            await self._drain_events()
+            turn = self._turn
+            if turn is None:
+                return
+            await self._flush_stream()
+            elapsed = time.monotonic() - turn.start
+            turn.widgets.thought.add_class("hidden")
+            turn.widgets.gutter.update(" ")
+            parts = [_fmt_elapsed_precise(elapsed)]
+            out_tok = self.session.last_turn_usage.completion_tokens
+            if out_tok > 0:
+                parts.append(f"{_fmt_tokens(out_tok)} tok")
+            turn.widgets.meta.update(Content.assemble(("  ·  ".join(parts), "$text-muted")))
+            turn.widgets.meta.remove_class("hidden")
+            self._scroll_to_bottom()
+        finally:
+            self._reset_turn_state()
+            self._update_context_usage()
+
+    async def _cancel_turn(self) -> None:
+        try:
+            await self._drain_events()
+            turn = self._turn
+            if turn is None:
+                return
+            await self._flush_stream()
+            if not turn.total_text and not turn.widgets.tool_cards:
+                await turn.widgets.container.remove()
+            else:
+                turn.widgets.thought.add_class("hidden")
+                turn.widgets.gutter.update(" ")
+                turn.widgets.meta.update(Content.assemble(("cancelled", "$text-muted")))
+                turn.widgets.meta.remove_class("hidden")
+            self._scroll_to_bottom()
+        finally:
+            self._reset_turn_state()
+            self._update_context_usage()
+
+    async def _fail_turn(self, error: str) -> None:
+        try:
+            await self._drain_events()
+            turn = self._turn
+            if turn is None:
+                return
+            await self._flush_stream()
+            if not turn.widgets.tool_cards:
+                await turn.widgets.container.remove()
+            else:
+                turn.widgets.thought.add_class("hidden")
+                turn.widgets.gutter.update(" ")
+                turn.widgets.meta.update(Content.assemble(("failed", "$error")))
+                turn.widgets.meta.remove_class("hidden")
+            await self.query_one("#transcript", VerticalScroll).mount(
+                Horizontal(
+                    Static("×", classes="error-glyph"),
+                    Static(error, markup=False, classes="error-text"),
+                    classes="error-message",
+                )
+            )
+            self._scroll_to_bottom()
+        finally:
+            self._reset_turn_state()
+            self._update_context_usage()
 
     def _reset_turn_state(self) -> None:
         self._turn = None
         self._worker = None
+        self._event_queue.clear()
+        self._draining_events = False
+        if self._approval_future is not None and not self._approval_future.done():
+            self._approval_future.cancel()
+        self._approval_future = None
+        self.query_one("#approval-bar", ApprovalBar).hide()
         self._show_turn_status(False)
         self.query_one("#input-panel", Horizontal).remove_class("busy")
         prompt_input = self.query_one("#prompt", Input)
@@ -1044,26 +1224,25 @@ class ShunyaApp(App[None]):
         self._spinner_index = (self._spinner_index + 1) % len(SPINNER_FRAMES)
         frame = SPINNER_FRAMES[self._spinner_index]
         elapsed = time.monotonic() - turn.start
-        est_tokens = len(turn.text) // 4
-        if turn.first_token is None:
-            phase = "thinking"
+        turn_est_tokens = len(turn.total_text) // 4
+        step_est_tokens = len(turn.step_text) // 4
+        if turn.first_token is None and not turn.widgets.tool_cards:
             turn.widgets.thought.update(
                 _shimmer("thinking…", self._spinner_index, "$primary", "$text-muted")
             )
-        else:
-            phase = "writing"
+        phase = turn.phase
 
         self.query_one("#turn-left", Static).update(
             Content.assemble((f"{frame} ", "$primary"), (phase, "$text-muted"))
         )
 
         right_parts: list[tuple[str, str]] = [(_fmt_elapsed(elapsed), "$text-muted")]
-        if est_tokens > 0:
-            right_parts.append((f"  {_fmt_tokens(est_tokens)} tok", "$text-muted"))
+        if turn_est_tokens > 0:
+            right_parts.append((f"  {_fmt_tokens(turn_est_tokens)} tok", "$text-muted"))
         right_parts.append(("   esc stop", "$text-muted"))
         self.query_one("#turn-right", Static).update(Content.assemble(*right_parts))
 
-        self._update_context_usage(extra=est_tokens)
+        self._update_context_usage(extra=step_est_tokens)
 
     def _update_context_usage(self, extra: int = 0) -> None:
         last = self.session.last_usage
@@ -1072,8 +1251,10 @@ class ShunyaApp(App[None]):
             _context_readout(used=used, window=self._context_window)
         )
 
-    def _scroll_to_bottom(self) -> None:
-        self.query_one("#transcript", VerticalScroll).scroll_end(animate=False)
+    def _scroll_to_bottom(self, *, force: bool = False) -> None:
+        transcript = self.query_one("#transcript", VerticalScroll)
+        if force or (transcript.max_scroll_y - transcript.scroll_y) <= 3:
+            transcript.scroll_end(animate=False)
 
     def action_cancel_turn(self) -> None:
         if self._busy and self._worker is not None:
@@ -1094,7 +1275,16 @@ class ShunyaApp(App[None]):
         self._update_context_usage()
 
 
-async def run_tui(session: AgentSession) -> int:
+async def run_tui(
+    session: AgentSession,
+    *,
+    theme: str = DEFAULT_THEME_NAME,
+    context_window: int = DEFAULT_CONTEXT_WINDOW,
+) -> int:
     """Launch the Textual TUI for the given session."""
-    await ShunyaApp(session).run_async()
+    await ShunyaApp(
+        session,
+        theme=theme,
+        context_window=context_window,
+    ).run_async()
     return 0
