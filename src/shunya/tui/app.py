@@ -16,7 +16,7 @@ from textual import events, work
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
-from textual.widgets import Input, Static
+from textual.widgets import Input, Rule, Static
 from textual.worker import Worker
 
 from shunya.config import (
@@ -27,10 +27,13 @@ from shunya.config import (
 from shunya.core.agent import (
     AgentEvent,
     AgentSession,
+    CompactionFinished,
+    CompactionStarted,
     MaxTurnsReached,
     ToolCallFinished,
     ToolCallStarted,
 )
+from shunya.core.compaction import extract_compaction_summary
 from shunya.core.commands import (
     match_commands,
     parse_permission_mode,
@@ -251,6 +254,10 @@ class ShunyaApp(App[None]):
                 continue
             if role == "user":
                 active_stream = None
+                summary = extract_compaction_summary(msg)
+                if summary is not None:
+                    await self._post_notice("compacted context")
+                    continue
                 content = msg.get("content")
                 text = content if isinstance(content, str) else ""
                 if text and (not self._history or self._history[-1] != text):
@@ -503,7 +510,19 @@ class ShunyaApp(App[None]):
 
     async def _post_notice(self, text: str) -> None:
         transcript = self.query_one("#transcript", VerticalScroll)
-        await transcript.mount(Static(text, markup=False, classes="system-notice"))
+        if "\n" in text:
+            await transcript.mount(
+                Static(text, markup=False, classes="system-notice-multiline")
+            )
+        else:
+            await transcript.mount(
+                Horizontal(
+                    Rule(classes="notice-rule"),
+                    Static(text, markup=False, classes="notice-text"),
+                    Rule(classes="notice-rule"),
+                    classes="system-notice",
+                )
+            )
         self._scroll_to_bottom(force=True)
 
     def _close_picker(self) -> None:
@@ -681,6 +700,7 @@ class ShunyaApp(App[None]):
             permissions=self.session.permissions,
             max_turns=self.session.max_turns,
             store=active_store,
+            context_window=self._context_window,
         )
         self._history = []
         self._history_index = None
@@ -702,6 +722,10 @@ class ShunyaApp(App[None]):
             self.query_one("#usage-panel", UsagePanel).show_usage(
                 self.session, self._context_window
             )
+            return
+        if name == "compact":
+            instructions = " ".join(args).strip() or None
+            self._worker = self._run_compact(instructions)
             return
         if name == "model":
             if not args:
@@ -821,6 +845,36 @@ class ShunyaApp(App[None]):
         self._worker = self._run_turn(prompt)
 
     @work(exclusive=True, group="chat")
+    async def _run_compact(self, instructions: str | None) -> None:
+        self.query_one("#input-panel", Horizontal).add_class("busy")
+        prompt_input = self.query_one("#prompt", Input)
+        prompt_input.disabled = True
+        self._show_turn_status(True)
+        self.query_one("#turn-left", Static).update(
+            Content.assemble(("compacting context…", "$text-muted"))
+        )
+        self.query_one("#turn-right", Static).update("")
+        try:
+            result = await self.session.compact(instructions)
+        except Exception as exc:  # noqa: BLE001 - surface error cleanly in TUI
+            await self._post_notice(f"Compaction failed: {exc}")
+        else:
+            if result is None:
+                await self._post_notice("Nothing to compact yet.")
+            else:
+                await self._post_notice(
+                    f"compacted {result.summarized_count} msgs · "
+                    f"{fmt_tokens(result.tokens_before)} → {fmt_tokens(result.tokens_after)}"
+                )
+        finally:
+            self._worker = None
+            self._show_turn_status(False)
+            self.query_one("#input-panel", Horizontal).remove_class("busy")
+            prompt_input.disabled = False
+            prompt_input.focus()
+            self._update_context_usage()
+
+    @work(exclusive=True, group="chat")
     async def _run_turn(self, prompt: str) -> None:
         try:
             await self.session.ask(
@@ -887,6 +941,18 @@ class ShunyaApp(App[None]):
                         await self._handle_tool_finished(event)
                     elif isinstance(event, MaxTurnsReached):
                         await self._handle_max_turns(event)
+                    elif isinstance(event, CompactionStarted):
+                        if self._turn is not None:
+                            self._turn.phase = "compacting"
+                    elif isinstance(event, CompactionFinished):
+                        if self._turn is not None:
+                            self._turn.phase = "thinking"
+                        r = event.result
+                        await self._post_notice(
+                            f"compacted {r.summarized_count} msgs · "
+                            f"{fmt_tokens(r.tokens_before)} → {fmt_tokens(r.tokens_after)}"
+                        )
+                        self._update_context_usage()
             finally:
                 self._draining_events = False
 

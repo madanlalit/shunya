@@ -46,6 +46,12 @@ COMMANDS: tuple[CommandSpec, ...] = (
         description="Show token usage and context window %",
     ),
     CommandSpec(
+        name="compact",
+        description="Summarize older history to free context",
+        usage="[instructions]",
+        takes_args=True,
+    ),
+    CommandSpec(
         name="settings",
         description="Configure permissions and theme",
         usage="[key [value]]",

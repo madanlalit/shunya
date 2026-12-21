@@ -12,6 +12,7 @@ from typing import Any
 
 from shunya.config import SESSIONS_DIR
 from shunya.core.client import TokenUsage
+from shunya.core.compaction import format_compaction_message
 
 SESSION_VERSION = 1
 MAX_TITLE_LEN = 64
@@ -108,6 +109,8 @@ class LoadedSession:
     last_usage: TokenUsage = field(default_factory=TokenUsage)
     tool_meta: dict[str, deque[ToolReplayMeta]] = field(default_factory=dict)
     reasoning_by_index: dict[int, str] = field(default_factory=dict)
+    last_summary: str | None = None
+    raw_message_count: int = 0
 
 
 class SessionError(ValueError):
@@ -126,6 +129,7 @@ class SessionStore:
         self._model: str = ""
         self._system_prompt: str = ""
         self._created_at: str = ""
+        self._raw_message_count: int = 0
 
     def start_new(self, *, cwd: Path, model: str, system_prompt: str) -> None:
         """Prepare a new lazy session (directory/file created on first saved turn)."""
@@ -138,6 +142,7 @@ class SessionStore:
         self._model = model
         self._system_prompt = system_prompt
         self._created_at = now.isoformat(timespec="seconds")
+        self._raw_message_count = 0
 
     def attach(self, loaded: LoadedSession) -> None:
         """Continue appending to an existing loaded session file."""
@@ -148,6 +153,7 @@ class SessionStore:
         self._model = loaded.model
         self._system_prompt = loaded.system_prompt
         self._created_at = ""
+        self._raw_message_count = loaded.raw_message_count
 
     def append_turn(
         self,
@@ -218,6 +224,43 @@ class SessionStore:
             fh.write(payload)
             fh.flush()
         self._header_written = True
+        self._raw_message_count += len(new_messages)
+
+    def append_compaction(
+        self,
+        summary: str,
+        *,
+        kept_count: int,
+        tokens_before: int,
+        usage: TokenUsage,
+        last_usage: TokenUsage,
+    ) -> None:
+        """Append a non-destructive compaction checkpoint to the JSONL log."""
+        if not self._header_written or self.path is None:
+            return
+        first_kept_index = max(0, self._raw_message_count - max(0, kept_count))
+        ts = _now_iso()
+        records = [
+            {
+                "type": "compaction",
+                "ts": ts,
+                "summary": summary,
+                "first_kept_index": first_kept_index,
+                "tokens_before": tokens_before,
+            },
+            {
+                "type": "usage",
+                "ts": ts,
+                "usage": _usage_to_dict(usage),
+                "last_usage": _usage_to_dict(last_usage),
+            },
+        ]
+        payload = "".join(
+            json.dumps(rec, ensure_ascii=False) + "\n" for rec in records
+        )
+        with self.path.open("a", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
 
     def _read_summary(self, path: Path) -> SessionSummary | None:
         try:
@@ -355,14 +398,13 @@ class SessionStore:
         model = str(header.get("model") or "")
         system_prompt = str(header.get("system_prompt") or "")
 
-        messages: list[dict[str, Any]] = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-
+        raw_messages: list[dict[str, Any]] = []
+        raw_tool_meta: list[tuple[int, ToolReplayMeta]] = []
+        raw_reasoning: list[tuple[int, str]] = []
         usage = TokenUsage()
         last_usage = TokenUsage()
-        tool_meta: dict[str, deque[ToolReplayMeta]] = {}
-        reasoning_by_index: dict[int, str] = {}
+        last_summary: str | None = None
+        first_kept_index: int | None = None
 
         for line in lines[1:]:
             if not line.strip():
@@ -377,18 +419,51 @@ class SessionStore:
             if rtype == "message":
                 msg = rec.get("message")
                 if isinstance(msg, dict) and msg.get("role"):
-                    msg_idx = len(messages)
-                    messages.append(msg)
+                    raw_idx = len(raw_messages)
+                    raw_messages.append(msg)
                     raw_meta = rec.get("meta")
                     if isinstance(raw_meta, dict):
-                        meta = ToolReplayMeta.from_dict(raw_meta)
-                        tool_meta.setdefault(meta.call_id, deque()).append(meta)
-                    raw_reasoning = rec.get("reasoning")
-                    if isinstance(raw_reasoning, str) and raw_reasoning:
-                        reasoning_by_index[msg_idx] = raw_reasoning
+                        raw_tool_meta.append(
+                            (raw_idx, ToolReplayMeta.from_dict(raw_meta))
+                        )
+                    raw_r = rec.get("reasoning")
+                    if isinstance(raw_r, str) and raw_r:
+                        raw_reasoning.append((raw_idx, raw_r))
+            elif rtype == "compaction":
+                summary_text = rec.get("summary")
+                raw_idx_kept = rec.get("first_kept_index")
+                if (
+                    isinstance(summary_text, str)
+                    and summary_text.strip()
+                    and isinstance(raw_idx_kept, int)
+                    and not isinstance(raw_idx_kept, bool)
+                ):
+                    last_summary = summary_text.strip()
+                    first_kept_index = max(0, min(len(raw_messages), raw_idx_kept))
             elif rtype == "usage":
                 usage = _usage_from_dict(rec.get("usage"))
                 last_usage = _usage_from_dict(rec.get("last_usage"))
+
+        # Project API context: [system] + [latest summary] + raw_messages[first_kept_index:]
+        messages: list[dict[str, Any]] = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        start_raw = 0
+        if last_summary is not None and first_kept_index is not None:
+            messages.append(format_compaction_message(last_summary))
+            start_raw = first_kept_index
+        msg_offset = len(messages)
+        messages.extend(raw_messages[start_raw:])
+
+        tool_meta: dict[str, deque[ToolReplayMeta]] = {}
+        for raw_idx, meta in raw_tool_meta:
+            if raw_idx >= start_raw:
+                tool_meta.setdefault(meta.call_id, deque()).append(meta)
+
+        reasoning_by_index: dict[int, str] = {}
+        for raw_idx, r_text in raw_reasoning:
+            if raw_idx >= start_raw:
+                reasoning_by_index[msg_offset + (raw_idx - start_raw)] = r_text
 
         return LoadedSession(
             id=session_id,
@@ -401,6 +476,8 @@ class SessionStore:
             last_usage=last_usage,
             tool_meta=tool_meta,
             reasoning_by_index=reasoning_by_index,
+            last_summary=last_summary,
+            raw_message_count=len(raw_messages),
         )
 
     def latest(self, *, cwd: Path | None = None) -> LoadedSession | None:

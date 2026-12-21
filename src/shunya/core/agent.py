@@ -10,7 +10,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from shunya.config import DEFAULT_CONTEXT_WINDOW
 from shunya.core.client import LLMClient, TokenUsage, ToolCall
+from shunya.core.compaction import (
+    DEFAULT_KEEP_RECENT_TOKENS,
+    DEFAULT_RESERVE_TOKENS,
+    CompactionResult,
+    estimate_messages_tokens,
+    extract_compaction_summary,
+    find_cut_point,
+    find_manual_cut_point,
+    format_compaction_message,
+    should_compact,
+    summarize_messages,
+)
 from shunya.core.context import build_system_prompt
 from shunya.core.permissions import ApprovalCallback, PermissionGate
 from shunya.core.sessions import LoadedSession, SessionStore, ToolReplayMeta
@@ -42,7 +55,25 @@ class MaxTurnsReached:
     limit: int
 
 
-AgentEvent = ToolCallStarted | ToolCallFinished | MaxTurnsReached
+@dataclass(frozen=True)
+class CompactionStarted:
+    """Emitted right before running automatic context compaction."""
+
+
+@dataclass(frozen=True)
+class CompactionFinished:
+    """Emitted after automatic context compaction completes."""
+
+    result: CompactionResult
+
+
+AgentEvent = (
+    ToolCallStarted
+    | ToolCallFinished
+    | MaxTurnsReached
+    | CompactionStarted
+    | CompactionFinished
+)
 
 
 def _add_usage(a: TokenUsage, b: TokenUsage) -> TokenUsage:
@@ -114,11 +145,16 @@ class AgentSession:
     max_turns: int | None = None
     system_prompt: str = ""
     store: SessionStore | None = None
+    context_window: int = DEFAULT_CONTEXT_WINDOW
+    reserve_tokens: int = DEFAULT_RESERVE_TOKENS
+    keep_recent_tokens: int = DEFAULT_KEEP_RECENT_TOKENS
+    auto_compact: bool = True
     messages: list[dict[str, Any]] = field(init=False)
     usage: TokenUsage = field(default_factory=TokenUsage, init=False)
     last_usage: TokenUsage = field(default_factory=TokenUsage, init=False)
     last_turn_usage: TokenUsage = field(default_factory=TokenUsage, init=False)
     last_persist_error: str | None = field(default=None, init=False)
+    last_summary: str | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         self.cwd = self.cwd.resolve()
@@ -146,6 +182,7 @@ class AgentSession:
         permissions: PermissionGate | None = None,
         max_turns: int | None = None,
         store: SessionStore | None = None,
+        context_window: int = DEFAULT_CONTEXT_WINDOW,
     ) -> AgentSession:
         """Resume an AgentSession from a previously persisted LoadedSession."""
         resolved_model = model or loaded.model
@@ -161,12 +198,14 @@ class AgentSession:
             max_turns=max_turns,
             system_prompt=loaded.system_prompt,
             store=store,
+            context_window=context_window,
         )
         if loaded.messages:
             session.messages = list(loaded.messages)
         session.usage = loaded.usage
         session.last_usage = loaded.last_usage
         session.last_turn_usage = TokenUsage()
+        session.last_summary = loaded.last_summary
         return session
 
     def reset(self) -> None:
@@ -179,6 +218,7 @@ class AgentSession:
         self.last_usage = TokenUsage()
         self.last_turn_usage = TokenUsage()
         self.last_persist_error = None
+        self.last_summary = None
         self.permissions.reset()
         if self.store is not None:
             self.store.start_new(
@@ -207,6 +247,90 @@ class AgentSession:
         except OSError as exc:
             self.last_persist_error = str(exc)
 
+    def _context_tokens(self) -> int:
+        reported = self.last_usage.prompt_tokens + self.last_usage.completion_tokens
+        if reported > 0:
+            return reported
+        return estimate_messages_tokens(self.messages)
+
+    async def compact(
+        self,
+        custom_instructions: str | None = None,
+        *,
+        manual: bool = True,
+        keep_recent_tokens: int | None = None,
+    ) -> CompactionResult | None:
+        """Summarize older messages into a compaction checkpoint, keeping recent ones."""
+        if len(self.messages) <= 2:
+            return None
+
+        system_msg = self.messages[0]
+        active = self.messages[1:]
+        prev_summary = self.last_summary
+        if prev_summary is None:
+            extracted = extract_compaction_summary(active[0])
+            if extracted is not None:
+                prev_summary = extracted
+        if prev_summary is not None and extract_compaction_summary(active[0]) is not None:
+            active = active[1:]
+
+        budget = (
+            self.keep_recent_tokens
+            if keep_recent_tokens is None
+            else keep_recent_tokens
+        )
+        cut = (
+            find_manual_cut_point(active, keep_recent_tokens=budget)
+            if manual
+            else find_cut_point(active, keep_recent_tokens=budget)
+        )
+        if cut is None:
+            return None
+
+        to_summarize = active[:cut]
+        kept = active[cut:]
+        tokens_before = self._context_tokens()
+
+        summary, sum_usage = await summarize_messages(
+            self.client,
+            self.model,
+            to_summarize,
+            previous_summary=prev_summary,
+            custom_instructions=custom_instructions,
+        )
+
+        summary_msg = format_compaction_message(summary)
+        self.messages = [system_msg, summary_msg, *kept]
+        self.last_summary = summary
+        self.usage = _add_usage(self.usage, sum_usage)
+        tokens_after = estimate_messages_tokens(self.messages)
+        self.last_usage = TokenUsage(
+            prompt_tokens=tokens_after,
+            completion_tokens=0,
+            total_tokens=tokens_after,
+        )
+
+        if self.store is not None:
+            try:
+                self.store.append_compaction(
+                    summary,
+                    kept_count=len(kept),
+                    tokens_before=tokens_before,
+                    usage=self.usage,
+                    last_usage=self.last_usage,
+                )
+                self.last_persist_error = None
+            except OSError as exc:
+                self.last_persist_error = str(exc)
+
+        return CompactionResult(
+            summary=summary,
+            tokens_before=tokens_before,
+            tokens_after=tokens_after,
+            summarized_count=len(to_summarize),
+            kept_count=len(kept),
+        )
+
     async def ask(
         self,
         user_text: str,
@@ -217,6 +341,20 @@ class AgentSession:
         confirm_command: ApprovalCallback | None = None,
     ) -> str:
         """Execute one user turn (with optional bash tool loop); roll back on failure."""
+        if self.auto_compact and should_compact(
+            self._context_tokens(),
+            self.context_window,
+            self.reserve_tokens,
+        ):
+            if on_event is not None:
+                on_event(CompactionStarted())
+            try:
+                result = await self.compact(manual=False)
+            except Exception:  # noqa: BLE001 - auto-compact failure shouldn't block turn
+                result = None
+            if result is not None and on_event is not None:
+                on_event(CompactionFinished(result))
+
         turn_start = len(self.messages)
         turn_usage = TokenUsage()
         turn_tool_meta: list[ToolReplayMeta] = []

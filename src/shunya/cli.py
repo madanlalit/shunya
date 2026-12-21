@@ -18,6 +18,8 @@ from rich.markup import escape
 from shunya.core.agent import (
     AgentEvent,
     AgentSession,
+    CompactionFinished,
+    CompactionStarted,
     MaxTurnsReached,
     ToolCallFinished,
     ToolCallStarted,
@@ -72,6 +74,14 @@ def _log_event_stderr(event: AgentEvent, *, newline_before: bool = False) -> Non
             err_console.print(f"[dim]✓ ok{dur}[/]")
     elif isinstance(event, MaxTurnsReached):
         err_console.print(f"[yellow]Reached max turns ({event.limit}).[/]")
+    elif isinstance(event, CompactionStarted):
+        err_console.print(f"{prefix}[dim]compacting context…[/]")
+    elif isinstance(event, CompactionFinished):
+        r = event.result
+        err_console.print(
+            f"[dim]compacted {r.summarized_count} msgs "
+            f"({r.tokens_before:,} → {r.tokens_after:,} tok)[/]"
+        )
 
 
 async def _repl_confirm(req: ApprovalRequest) -> ApprovalDecision:
@@ -224,6 +234,21 @@ async def run_repl(
                 err_console.print("[dim]Started a new session.[/]")
             elif cmd_name == "usage":
                 err_console.print(escape(format_usage(session, context_window)))
+            elif cmd_name == "compact":
+                instructions = " ".join(cmd_args).strip() or None
+                err_console.print("[dim]compacting context…[/]")
+                try:
+                    result = await session.compact(instructions)
+                except APIError as exc:
+                    err_console.print(f"[red]Error: {escape(str(exc))}[/]")
+                else:
+                    if result is None:
+                        err_console.print("[dim]Nothing to compact yet.[/]")
+                    else:
+                        err_console.print(
+                            f"[dim]compacted {result.summarized_count} msgs "
+                            f"({result.tokens_before:,} → {result.tokens_after:,} tok)[/]"
+                        )
             elif cmd_name == "model":
                 if not cmd_args:
                     err_console.print(f"[dim]model: {escape(session.model)}[/]")
@@ -255,6 +280,7 @@ async def run_repl(
                         permissions=session.permissions,
                         max_turns=session.max_turns,
                         store=session.store,
+                        context_window=context_window,
                     )
                     count = sum(1 for m in session.messages if m.get("role") != "system")
                     err_console.print(
@@ -444,6 +470,7 @@ async def _amain(args: argparse.Namespace) -> int:
                 permissions=PermissionGate(mode=perm_mode),
                 max_turns=args.max_turns,
                 store=active_store,
+                context_window=config.context_window,
             )
         else:
             session = AgentSession(
@@ -454,6 +481,7 @@ async def _amain(args: argparse.Namespace) -> int:
                 permissions=PermissionGate(mode=perm_mode),
                 max_turns=args.max_turns,
                 store=active_store,
+                context_window=config.context_window,
             )
         try:
             if args.prompt is not None:
