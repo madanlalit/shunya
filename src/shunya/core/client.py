@@ -26,11 +26,22 @@ class TokenUsage:
 
 
 @dataclass(frozen=True)
+class ToolCall:
+    """Normalized function call requested by the model."""
+
+    id: str
+    name: str
+    arguments: str
+
+
+@dataclass(frozen=True)
 class ModelResponse:
     """Normalized result of a single chat completion call."""
 
     content: str
     usage: TokenUsage = field(default_factory=TokenUsage)
+    tool_calls: tuple[ToolCall, ...] = ()
+    finish_reason: str | None = None
 
 
 class LLMClient:
@@ -64,6 +75,8 @@ class LLMClient:
         self,
         messages: list[dict[str, Any]],
         model: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
         on_delta: Callable[[str], None] | None = None,
     ) -> ModelResponse:
         """Send one chat completion request, streaming SSE text when on_delta is set."""
@@ -71,6 +84,10 @@ class LLMClient:
             "model": model or self.config.model,
             "messages": messages,
         }
+        if tools:
+            payload["tools"] = tools
+            if tool_choice is not None:
+                payload["tool_choice"] = tool_choice
         if on_delta is not None:
             payload["stream"] = True
             payload["stream_options"] = {"include_usage": True}
@@ -108,10 +125,17 @@ class LLMClient:
     @staticmethod
     def _parse_response(data: dict[str, Any]) -> ModelResponse:
         choices = data.get("choices") or []
-        message = (choices[0].get("message") or {}) if choices else {}
+        choice = choices[0] if choices else {}
+        message = choice.get("message") or {}
+        raw_calls = message.get("tool_calls") or []
+        tool_calls = tuple(
+            _normalize_tool_call(tc, idx) for idx, tc in enumerate(raw_calls)
+        )
         return ModelResponse(
             content=message.get("content") or "",
             usage=_parse_usage(data.get("usage")),
+            tool_calls=tool_calls,
+            finish_reason=choice.get("finish_reason"),
         )
 
     @staticmethod
@@ -121,6 +145,8 @@ class LLMClient:
     ) -> ModelResponse:
         chunks: list[str] = []
         usage = TokenUsage()
+        finish_reason: str | None = None
+        tc_buffers: dict[int, dict[str, str]] = {}
 
         async for line in resp.aiter_lines():
             if not line or not line.startswith("data:"):
@@ -139,25 +165,91 @@ class LLMClient:
                 raise APIError(
                     f"Sarvam API returned unexpected SSE event: {event!r}"
                 )
+            if event.get("error"):
+                err = event["error"]
+                msg = (
+                    err.get("message", str(err))
+                    if isinstance(err, dict)
+                    else str(err)
+                )
+                raise APIError(f"Sarvam API stream error: {msg}")
             choices = event.get("choices") or []
-            if choices:
-                delta = choices[0].get("delta") or {}
+            if choices and isinstance(choices[0], dict):
+                choice = choices[0]
+                if choice.get("finish_reason") is not None:
+                    finish_reason = choice["finish_reason"]
+                delta = choice.get("delta")
+                if not isinstance(delta, dict):
+                    delta = {}
                 text = delta.get("content")
-                if text:
+                if isinstance(text, str) and text:
                     chunks.append(text)
                     on_delta(text)
+                for tc_delta in delta.get("tool_calls") or []:
+                    if not isinstance(tc_delta, dict):
+                        continue
+                    raw_idx = tc_delta.get("index")
+                    idx = (
+                        raw_idx
+                        if isinstance(raw_idx, int) and not isinstance(raw_idx, bool)
+                        else 0
+                    )
+                    buf = tc_buffers.setdefault(
+                        idx, {"id": "", "name": "", "arguments": ""}
+                    )
+                    tc_id = tc_delta.get("id")
+                    if isinstance(tc_id, str) and tc_id:
+                        buf["id"] += tc_id
+                    fn = tc_delta.get("function")
+                    if isinstance(fn, dict):
+                        fn_name = fn.get("name")
+                        if isinstance(fn_name, str) and fn_name:
+                            buf["name"] += fn_name
+                        fn_args = fn.get("arguments")
+                        if isinstance(fn_args, str) and fn_args:
+                            buf["arguments"] += fn_args
 
             if event.get("usage"):
                 usage = _parse_usage(event["usage"])
 
-        return ModelResponse(content="".join(chunks), usage=usage)
+        tool_calls = tuple(
+            ToolCall(
+                id=buf["id"] or f"call_{idx}",
+                name=buf["name"],
+                arguments=buf["arguments"],
+            )
+            for idx, buf in sorted(tc_buffers.items())
+        )
+        return ModelResponse(
+            content="".join(chunks),
+            usage=usage,
+            tool_calls=tool_calls,
+            finish_reason=finish_reason,
+        )
+
+
+def _normalize_tool_call(raw: dict[str, Any], index: int) -> ToolCall:
+    fn = raw.get("function") or {}
+    args = fn.get("arguments")
+    if isinstance(args, dict):
+        args_str = json.dumps(args)
+    else:
+        args_str = args or ""
+    return ToolCall(
+        id=raw.get("id") or f"call_{index}",
+        name=fn.get("name") or "",
+        arguments=args_str,
+    )
 
 
 def _parse_usage(raw: dict[str, Any] | None) -> TokenUsage:
-    if not raw:
+    if not raw or not isinstance(raw, dict):
         return TokenUsage()
+    prompt = raw.get("prompt_tokens") or 0
+    completion = raw.get("completion_tokens") or 0
+    total = raw.get("total_tokens") or (prompt + completion)
     return TokenUsage(
-        prompt_tokens=raw.get("prompt_tokens") or 0,
-        completion_tokens=raw.get("completion_tokens") or 0,
-        total_tokens=raw.get("total_tokens") or 0,
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        total_tokens=total,
     )
