@@ -188,7 +188,10 @@ class AgentSession:
             )
 
     def _persist_turn(
-        self, turn_start: int, tool_meta: list[ToolReplayMeta]
+        self,
+        turn_start: int,
+        tool_meta: list[ToolReplayMeta],
+        reasoning_by_offset: dict[int, str],
     ) -> None:
         if self.store is None:
             return
@@ -198,6 +201,7 @@ class AgentSession:
                 usage=self.usage,
                 last_usage=self.last_usage,
                 tool_meta=tool_meta,
+                reasoning_by_offset=reasoning_by_offset,
             )
             self.last_persist_error = None
         except OSError as exc:
@@ -208,6 +212,7 @@ class AgentSession:
         user_text: str,
         *,
         on_delta: Callable[[str], None] | None = None,
+        on_reasoning: Callable[[str], None] | None = None,
         on_event: Callable[[AgentEvent], None] | None = None,
         confirm_command: ApprovalCallback | None = None,
     ) -> str:
@@ -215,6 +220,7 @@ class AgentSession:
         turn_start = len(self.messages)
         turn_usage = TokenUsage()
         turn_tool_meta: list[ToolReplayMeta] = []
+        turn_reasoning: dict[int, str] = {}
         self.messages.append({"role": "user", "content": user_text})
         tools = [BASH_TOOL_SCHEMA] if self.tools_enabled else None
         tool_choice = "auto" if self.tools_enabled else None
@@ -223,24 +229,33 @@ class AgentSession:
         try:
             while self.max_turns is None or step < self.max_turns:
                 step += 1
-                reply = await self.client.chat(
-                    messages=self.messages,
-                    model=self.model,
-                    tools=tools,
-                    tool_choice=tool_choice,
-                    on_delta=on_delta,
-                )
+                chat_kwargs: dict[str, Any] = {
+                    "messages": self.messages,
+                    "model": self.model,
+                    "tools": tools,
+                    "tool_choice": tool_choice,
+                    "on_delta": on_delta,
+                }
+                if on_reasoning is not None:
+                    chat_kwargs["on_reasoning"] = on_reasoning
+                reply = await self.client.chat(**chat_kwargs)
                 turn_usage = _add_usage(turn_usage, reply.usage)
                 if reply.usage.prompt_tokens > 0 or reply.usage.total_tokens > 0:
                     self.last_usage = reply.usage
                 self.usage = _add_usage(self.usage, reply.usage)
 
                 if not self.tools_enabled or not reply.tool_calls:
+                    offset = len(self.messages) - turn_start
+                    if reply.reasoning:
+                        turn_reasoning[offset] = reply.reasoning
                     self.messages.append({"role": "assistant", "content": reply.content})
                     self.last_turn_usage = turn_usage
-                    self._persist_turn(turn_start, turn_tool_meta)
+                    self._persist_turn(turn_start, turn_tool_meta, turn_reasoning)
                     return reply.content
 
+                offset = len(self.messages) - turn_start
+                if reply.reasoning:
+                    turn_reasoning[offset] = reply.reasoning
                 self.messages.append(
                     _assistant_tool_calls_message(reply.content, reply.tool_calls)
                 )
@@ -266,7 +281,7 @@ class AgentSession:
             notice = f"Stopped after reaching max turns ({self.max_turns})."
             self.messages.append({"role": "assistant", "content": notice})
             self.last_turn_usage = turn_usage
-            self._persist_turn(turn_start, turn_tool_meta)
+            self._persist_turn(turn_start, turn_tool_meta, turn_reasoning)
             return notice
         except BaseException:
             # Keep conversation history free of dangling assistant.tool_calls.

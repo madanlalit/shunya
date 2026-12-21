@@ -42,6 +42,7 @@ class ModelResponse:
     usage: TokenUsage = field(default_factory=TokenUsage)
     tool_calls: tuple[ToolCall, ...] = ()
     finish_reason: str | None = None
+    reasoning: str = ""
 
 
 class LLMClient:
@@ -78,8 +79,9 @@ class LLMClient:
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
         on_delta: Callable[[str], None] | None = None,
+        on_reasoning: Callable[[str], None] | None = None,
     ) -> ModelResponse:
-        """Send one chat completion request, streaming SSE text when on_delta is set."""
+        """Send one chat completion request, streaming SSE when callbacks are set."""
         payload: dict[str, Any] = {
             "model": model or self.config.model,
             "messages": messages,
@@ -88,12 +90,13 @@ class LLMClient:
             payload["tools"] = tools
             if tool_choice is not None:
                 payload["tool_choice"] = tool_choice
-        if on_delta is not None:
+        streaming = on_delta is not None or on_reasoning is not None
+        if streaming:
             payload["stream"] = True
             payload["stream_options"] = {"include_usage": True}
 
         try:
-            if on_delta is None:
+            if not streaming:
                 resp = await self._http.post("/chat/completions", json=payload)
                 resp.raise_for_status()
                 try:
@@ -113,7 +116,11 @@ class LLMClient:
                 if resp.is_error:
                     await resp.aread()
                     resp.raise_for_status()
-                return await self._parse_stream(resp, on_delta)
+                return await self._parse_stream(
+                    resp,
+                    on_delta=on_delta,
+                    on_reasoning=on_reasoning,
+                )
         except httpx2.HTTPStatusError as exc:
             detail = exc.response.text.strip()[:500]
             raise APIError(
@@ -131,19 +138,23 @@ class LLMClient:
         tool_calls = tuple(
             _normalize_tool_call(tc, idx) for idx, tc in enumerate(raw_calls)
         )
+        reasoning = _extract_reasoning(message)
         return ModelResponse(
             content=message.get("content") or "",
             usage=_parse_usage(data.get("usage")),
             tool_calls=tool_calls,
             finish_reason=choice.get("finish_reason"),
+            reasoning=reasoning,
         )
 
     @staticmethod
     async def _parse_stream(
         resp: httpx2.Response,
-        on_delta: Callable[[str], None],
+        on_delta: Callable[[str], None] | None = None,
+        on_reasoning: Callable[[str], None] | None = None,
     ) -> ModelResponse:
         chunks: list[str] = []
+        reasoning_chunks: list[str] = []
         usage = TokenUsage()
         finish_reason: str | None = None
         tc_buffers: dict[int, dict[str, str]] = {}
@@ -181,10 +192,16 @@ class LLMClient:
                 delta = choice.get("delta")
                 if not isinstance(delta, dict):
                     delta = {}
+                reasoning_text = _extract_reasoning(delta)
+                if reasoning_text:
+                    reasoning_chunks.append(reasoning_text)
+                    if on_reasoning is not None:
+                        on_reasoning(reasoning_text)
                 text = delta.get("content")
                 if isinstance(text, str) and text:
                     chunks.append(text)
-                    on_delta(text)
+                    if on_delta is not None:
+                        on_delta(text)
                 for tc_delta in delta.get("tool_calls") or []:
                     if not isinstance(tc_delta, dict):
                         continue
@@ -225,7 +242,15 @@ class LLMClient:
             usage=usage,
             tool_calls=tool_calls,
             finish_reason=finish_reason,
+            reasoning="".join(reasoning_chunks),
         )
+
+
+def _extract_reasoning(mapping: dict[str, Any]) -> str:
+    raw = mapping.get("reasoning_content")
+    if not isinstance(raw, str):
+        raw = mapping.get("reasoning")
+    return raw if isinstance(raw, str) else ""
 
 
 def _normalize_tool_call(raw: dict[str, Any], index: int) -> ToolCall:

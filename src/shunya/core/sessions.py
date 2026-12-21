@@ -107,6 +107,7 @@ class LoadedSession:
     usage: TokenUsage = field(default_factory=TokenUsage)
     last_usage: TokenUsage = field(default_factory=TokenUsage)
     tool_meta: dict[str, deque[ToolReplayMeta]] = field(default_factory=dict)
+    reasoning_by_index: dict[int, str] = field(default_factory=dict)
 
 
 class SessionError(ValueError):
@@ -155,6 +156,7 @@ class SessionStore:
         usage: TokenUsage,
         last_usage: TokenUsage,
         tool_meta: list[ToolReplayMeta] | None = None,
+        reasoning_by_offset: dict[int, str] | None = None,
     ) -> None:
         """Append one completed turn's messages and usage totals as JSONL lines."""
         if not new_messages or self.path is None or self.session_id is None:
@@ -181,7 +183,7 @@ class SessionStore:
         for item in tool_meta or []:
             meta_by_id.setdefault(item.call_id, deque()).append(item)
 
-        for msg in new_messages:
+        for offset, msg in enumerate(new_messages):
             rec: dict[str, Any] = {
                 "type": "message",
                 "ts": ts,
@@ -192,6 +194,12 @@ class SessionStore:
                 pending = meta_by_id.get(call_id)
                 if pending:
                     rec["meta"] = pending.popleft().to_dict()
+            elif (
+                msg.get("role") == "assistant"
+                and reasoning_by_offset
+                and reasoning_by_offset.get(offset)
+            ):
+                rec["reasoning"] = reasoning_by_offset[offset]
             records.append(rec)
 
         records.append(
@@ -354,6 +362,7 @@ class SessionStore:
         usage = TokenUsage()
         last_usage = TokenUsage()
         tool_meta: dict[str, deque[ToolReplayMeta]] = {}
+        reasoning_by_index: dict[int, str] = {}
 
         for line in lines[1:]:
             if not line.strip():
@@ -368,11 +377,15 @@ class SessionStore:
             if rtype == "message":
                 msg = rec.get("message")
                 if isinstance(msg, dict) and msg.get("role"):
+                    msg_idx = len(messages)
                     messages.append(msg)
                     raw_meta = rec.get("meta")
                     if isinstance(raw_meta, dict):
                         meta = ToolReplayMeta.from_dict(raw_meta)
                         tool_meta.setdefault(meta.call_id, deque()).append(meta)
+                    raw_reasoning = rec.get("reasoning")
+                    if isinstance(raw_reasoning, str) and raw_reasoning:
+                        reasoning_by_index[msg_idx] = raw_reasoning
             elif rtype == "usage":
                 usage = _usage_from_dict(rec.get("usage"))
                 last_usage = _usage_from_dict(rec.get("last_usage"))
@@ -387,6 +400,7 @@ class SessionStore:
             usage=usage,
             last_usage=last_usage,
             tool_meta=tool_meta,
+            reasoning_by_index=reasoning_by_index,
         )
 
     def latest(self, *, cwd: Path | None = None) -> LoadedSession | None:

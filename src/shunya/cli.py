@@ -471,6 +471,9 @@ async def _amain(args: argparse.Namespace) -> int:
                     theme=config.theme,
                     context_window=config.context_window,
                     resume_tool_meta=loaded.tool_meta if loaded is not None else None,
+                    resume_reasoning=(
+                        loaded.reasoning_by_index if loaded is not None else None
+                    ),
                 )
             return await run_repl(
                 session,

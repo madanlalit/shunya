@@ -60,6 +60,7 @@ from shunya.tui.widgets import (
     OptionPicker,
     PickerOption,
     SlashMenu,
+    ThinkingBlock,
     ToolCallCard,
     UsagePanel,
 )
@@ -93,6 +94,10 @@ class _Turn:
     step_text: str = ""
     total_text: str = ""
     buffer: list[str] = field(default_factory=list)
+    reasoning_start: float | None = None
+    reasoning_text: str = ""
+    reasoning_buffer: list[str] = field(default_factory=list)
+    reasoning_block: ThinkingBlock | None = None
 
 
 class ShunyaApp(App[None]):
@@ -117,6 +122,7 @@ class ShunyaApp(App[None]):
         theme: str = DEFAULT_THEME_NAME,
         context_window: int = DEFAULT_CONTEXT_WINDOW,
         resume_tool_meta: dict[str, deque[ToolReplayMeta]] | None = None,
+        resume_reasoning: dict[int, str] | None = None,
     ) -> None:
         super().__init__()
         self.session = session
@@ -135,6 +141,7 @@ class ShunyaApp(App[None]):
         )
         self._context_window = context_window
         self._resume_tool_meta = resume_tool_meta or {}
+        self._resume_reasoning = resume_reasoning or {}
         self._picker_mode: (
             Literal[
                 "settings",
@@ -238,7 +245,7 @@ class ShunyaApp(App[None]):
             cid: deque(items) for cid, items in self._resume_tool_meta.items()
         }
 
-        for msg in self.session.messages:
+        for msg_idx, msg in enumerate(self.session.messages):
             role = msg.get("role")
             if role == "system":
                 continue
@@ -266,6 +273,11 @@ class ShunyaApp(App[None]):
                             ),
                             classes="assistant-message",
                         )
+                    )
+                reasoning = self._resume_reasoning.get(msg_idx)
+                if reasoning:
+                    await active_stream.mount(
+                        ThinkingBlock(reasoning, finished=True)
                     )
                 content = msg.get("content")
                 if isinstance(content, str) and content:
@@ -319,6 +331,7 @@ class ShunyaApp(App[None]):
                 card.finish(result, duration_s)
 
         self._resume_tool_meta = {}
+        self._resume_reasoning = {}
         self._update_context_usage()
         self._scroll_to_bottom(force=True)
 
@@ -673,6 +686,7 @@ class ShunyaApp(App[None]):
         self._history_index = None
         self._history_draft = ""
         self._resume_tool_meta = loaded.tool_meta
+        self._resume_reasoning = loaded.reasoning_by_index
         await self.query_one("#transcript", VerticalScroll).remove_children()
         self._render_chrome()
         await self._replay_history()
@@ -812,6 +826,7 @@ class ShunyaApp(App[None]):
             await self.session.ask(
                 prompt,
                 on_delta=self._on_delta,
+                on_reasoning=self._on_reasoning,
                 on_event=self._on_agent_event,
                 confirm_command=self._confirm_command,
             )
@@ -822,6 +837,26 @@ class ShunyaApp(App[None]):
             await self._fail_turn(str(exc))
         else:
             await self._finish_turn()
+
+    def _on_reasoning(self, chunk: str) -> None:
+        turn = self._turn
+        if turn is None:
+            return
+        if turn.reasoning_start is None:
+            turn.reasoning_start = time.monotonic()
+            turn.widgets.thought.add_class("hidden")
+        turn.phase = "thinking"
+        turn.reasoning_buffer.append(chunk)
+
+    def _finish_reasoning_block(self, turn: _Turn) -> None:
+        if turn.reasoning_block is None:
+            return
+        elapsed = (
+            time.monotonic() - turn.reasoning_start
+            if turn.reasoning_start is not None
+            else None
+        )
+        turn.reasoning_block.finish(elapsed)
 
     def _on_delta(self, chunk: str) -> None:
         # Runs on the event loop; the interval timer flushes the buffer.
@@ -860,6 +895,10 @@ class ShunyaApp(App[None]):
         if turn is None:
             return
         await self._flush_stream()
+        self._finish_reasoning_block(turn)
+        turn.reasoning_block = None
+        turn.reasoning_text = ""
+        turn.reasoning_start = None
         turn.widgets.thought.add_class("hidden")
         turn.widgets.gutter.update("")
         turn.widgets.body = None
@@ -940,20 +979,37 @@ class ShunyaApp(App[None]):
     async def _flush_stream(self) -> None:
         async with self._flush_lock:
             turn = self._turn
-            if turn is None or not turn.buffer:
+            if turn is None or (not turn.buffer and not turn.reasoning_buffer):
                 return
-            chunk = "".join(turn.buffer)
-            turn.buffer.clear()
-            turn.step_text += chunk
-            turn.total_text += chunk
-            body = turn.widgets.body
-            if body is None:
-                body = ShunyaMarkdown(turn.step_text, classes="assistant-body")
-                turn.widgets.body = body
-                await turn.widgets.stream.mount(body)
-            else:
-                body.remove_class("hidden")
-                body.update(turn.step_text)
+            if turn.reasoning_buffer:
+                rchunk = "".join(turn.reasoning_buffer)
+                turn.reasoning_buffer.clear()
+                turn.reasoning_text += rchunk
+                block = turn.reasoning_block
+                if block is None:
+                    block = ThinkingBlock(turn.reasoning_text, finished=False)
+                    turn.reasoning_block = block
+                    turn.widgets.thought.add_class("hidden")
+                    if turn.widgets.body is not None and not turn.step_text:
+                        await turn.widgets.stream.mount(block, before=turn.widgets.body)
+                    else:
+                        await turn.widgets.stream.mount(block)
+                else:
+                    block.set_text(turn.reasoning_text)
+            if turn.buffer:
+                self._finish_reasoning_block(turn)
+                chunk = "".join(turn.buffer)
+                turn.buffer.clear()
+                turn.step_text += chunk
+                turn.total_text += chunk
+                body = turn.widgets.body
+                if body is None:
+                    body = ShunyaMarkdown(turn.step_text, classes="assistant-body")
+                    turn.widgets.body = body
+                    await turn.widgets.stream.mount(body)
+                else:
+                    body.remove_class("hidden")
+                    body.update(turn.step_text)
             self._scroll_to_bottom()
 
     async def _finish_turn(self) -> None:
@@ -963,6 +1019,7 @@ class ShunyaApp(App[None]):
             if turn is None:
                 return
             await self._flush_stream()
+            self._finish_reasoning_block(turn)
             elapsed = time.monotonic() - turn.start
             turn.widgets.thought.add_class("hidden")
             turn.widgets.gutter.update("")
@@ -984,7 +1041,12 @@ class ShunyaApp(App[None]):
             if turn is None:
                 return
             await self._flush_stream()
-            if not turn.total_text and not turn.widgets.tool_cards:
+            self._finish_reasoning_block(turn)
+            if (
+                not turn.total_text
+                and not turn.widgets.tool_cards
+                and not turn.reasoning_text
+            ):
                 await turn.widgets.container.remove()
             else:
                 turn.widgets.thought.add_class("hidden")
@@ -1050,8 +1112,12 @@ class ShunyaApp(App[None]):
         frame = SPINNER_FRAMES[self._spinner_index]
         elapsed = time.monotonic() - turn.start
         turn_est_tokens = len(turn.total_text) // 4
-        step_est_tokens = len(turn.step_text) // 4
-        if turn.first_token is None and not turn.widgets.tool_cards:
+        step_est_tokens = (len(turn.step_text) + len(turn.reasoning_text)) // 4
+        if (
+            turn.first_token is None
+            and not turn.widgets.tool_cards
+            and turn.reasoning_block is None
+        ):
             turn.widgets.thought.update(
                 shimmer("thinking…", self._spinner_index, "$primary", "$text-muted")
             )
@@ -1119,6 +1185,7 @@ async def run_tui(
     theme: str = DEFAULT_THEME_NAME,
     context_window: int = DEFAULT_CONTEXT_WINDOW,
     resume_tool_meta: dict[str, deque[ToolReplayMeta]] | None = None,
+    resume_reasoning: dict[int, str] | None = None,
 ) -> int:
     """Launch the Textual TUI for the given session."""
     await ShunyaApp(
@@ -1126,5 +1193,6 @@ async def run_tui(
         theme=theme,
         context_window=context_window,
         resume_tool_meta=resume_tool_meta,
+        resume_reasoning=resume_reasoning,
     ).run_async()
     return 0
