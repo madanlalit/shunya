@@ -1,4 +1,4 @@
-![shunya](logo-wordmark.svg)
+![shunya](assets/logo-wordmark.svg)
 
 # shunya
 
