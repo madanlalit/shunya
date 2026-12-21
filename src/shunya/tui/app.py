@@ -13,7 +13,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from pygments.token import Token
 from textual import events, work
@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 
 from shunya.config import (
     DEFAULT_CONTEXT_WINDOW,
+    DEFAULT_MODEL,
     DEFAULT_THEME as DEFAULT_THEME_NAME,
     SHUNYA_HOME,
     THEMES_DIR,
@@ -44,10 +45,23 @@ from shunya.core.agent import (
     ToolCallFinished,
     ToolCallStarted,
 )
+from shunya.core.commands import (
+    CommandSpec,
+    match_commands,
+    parse_permission_mode,
+    parse_slash_command,
+)
 from shunya.core.permissions import ApprovalDecision, ApprovalRequest
-from shunya.core.sessions import ToolReplayMeta
+from shunya.core.sessions import SessionError, SessionStore, ToolReplayMeta
 from shunya.core.tools import ToolResult
-from shunya.tui.widgets import ApprovalBar, ToolCallCard
+from shunya.tui.widgets import (
+    ApprovalBar,
+    OptionPicker,
+    PickerOption,
+    SlashMenu,
+    ToolCallCard,
+    UsagePanel,
+)
 
 FLUSH_INTERVAL = 0.05
 SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -578,6 +592,15 @@ class ShunyaApp(App[None]):
         color: $warning;
     }
 
+    .system-notice {
+        height: auto;
+        margin: 1 0 0 0;
+        padding: 1 2;
+        background: transparent;
+        border-left: solid $shunya-rule;
+        color: $text-muted;
+    }
+
     .assistant-meta {
         width: 100%;
         height: 1;
@@ -803,8 +826,22 @@ class ShunyaApp(App[None]):
         self._draining_events = False
         self._spinner_index = 0
         self._requested_theme = theme
+        self._shunya_themes: list[str] = [DEFAULT_THEME.name]
+        self._known_models: list[str] = list(
+            dict.fromkeys([session.model, DEFAULT_MODEL])
+        )
         self._context_window = context_window
         self._resume_tool_meta = resume_tool_meta or {}
+        self._picker_mode: (
+            Literal[
+                "settings",
+                "settings:permissions",
+                "settings:theme",
+                "resume",
+                "model",
+            ]
+            | None
+        ) = None
         self._history: list[str] = []
         self._history_index: int | None = None
         self._history_draft = ""
@@ -847,22 +884,30 @@ class ShunyaApp(App[None]):
                     yield Static(id="turn-left")
                     yield Static(id="turn-right")
             yield ApprovalBar(id="approval-bar", classes="hidden")
+            yield UsagePanel(id="usage-panel", classes="hidden")
+            yield OptionPicker(id="option-picker", classes="hidden")
+            yield SlashMenu(id="slash-menu", classes="hidden")
             with Horizontal(id="input-panel"):
                 yield Input(id="prompt")
 
     async def on_mount(self) -> None:
         self.register_theme(DEFAULT_THEME)
+        self._shunya_themes = [DEFAULT_THEME.name]
         for theme in _discover_themes().values():
             self.register_theme(theme)
+            if theme.name not in self._shunya_themes:
+                self._shunya_themes.append(theme.name)
 
         requested = self._requested_theme
         if requested.endswith(".toml") or os.sep in requested:
             theme = _theme_from_file(Path(requested).expanduser())
             if theme is not None:
                 self.register_theme(theme)
+                if theme.name not in self._shunya_themes:
+                    self._shunya_themes.append(theme.name)
                 requested = theme.name
         self.theme = (
-            requested if requested in self.available_themes else DEFAULT_THEME.name
+            requested if requested in self._shunya_themes else DEFAULT_THEME.name
         )
 
         self._render_chrome()
@@ -975,7 +1020,7 @@ class ShunyaApp(App[None]):
         if self.is_mounted:
             self._render_chrome()
 
-    def on_key(self, event: events.Key) -> None:
+    async def on_key(self, event: events.Key) -> None:
         if self._approval_future is not None and not self._approval_future.done():
             key = event.key
             if key == "y":
@@ -991,6 +1036,79 @@ class ShunyaApp(App[None]):
                 event.stop()
                 event.prevent_default()
             return
+
+        usage_panel = self.query_one("#usage-panel", UsagePanel)
+        if usage_panel.is_open and event.key in ("escape", "enter"):
+            usage_panel.hide()
+            event.stop()
+            event.prevent_default()
+            return
+
+        picker = self.query_one("#option-picker", OptionPicker)
+        if picker.is_open:
+            key = event.key
+            if key == "up":
+                picker.move(-1)
+                event.stop()
+                event.prevent_default()
+            elif key == "down":
+                picker.move(1)
+                event.stop()
+                event.prevent_default()
+            elif key == "enter":
+                opt = picker.selected()
+                event.stop()
+                event.prevent_default()
+                if opt is not None:
+                    await self._handle_picker_select(opt.id)
+            elif key == "escape":
+                event.stop()
+                event.prevent_default()
+                await self._handle_picker_cancel()
+            return
+
+        menu = self.query_one("#slash-menu", SlashMenu)
+        if menu.is_open:
+            key = event.key
+            if key == "up":
+                menu.move(-1)
+                event.stop()
+                event.prevent_default()
+                return
+            if key == "down":
+                menu.move(1)
+                event.stop()
+                event.prevent_default()
+                return
+            if key == "tab":
+                spec = menu.selected()
+                if spec is not None:
+                    prompt_input = self.query_one("#prompt", Input)
+                    prompt_input.value = f"/{spec.name}" + (
+                        " " if spec.takes_args else ""
+                    )
+                    prompt_input.cursor_position = len(prompt_input.value)
+                    if spec.takes_args:
+                        menu.hide()
+                event.stop()
+                event.prevent_default()
+                return
+            if key == "enter":
+                spec = menu.selected()
+                if spec is not None:
+                    prompt_input = self.query_one("#prompt", Input)
+                    self._record_history(prompt_input.value.strip())
+                    prompt_input.value = ""
+                    menu.hide()
+                    event.stop()
+                    event.prevent_default()
+                    await self._execute_slash_command(spec.name, [])
+                return
+            if key == "escape":
+                menu.hide()
+                event.stop()
+                event.prevent_default()
+                return
 
         if self._busy or not self._history:
             return
@@ -1021,6 +1139,294 @@ class ShunyaApp(App[None]):
             prompt_input.cursor_position = len(prompt_input.value)
             event.prevent_default()
 
+    def _record_history(self, prompt: str) -> None:
+        if prompt and (not self._history or self._history[-1] != prompt):
+            self._history.append(prompt)
+        self._history_index = None
+        self._history_draft = ""
+
+    async def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id != "prompt":
+            return
+        menu = self.query_one("#slash-menu", SlashMenu)
+        val = event.value
+        if val:
+            self.query_one("#usage-panel", UsagePanel).hide()
+        if (
+            self._busy
+            or self._picker_mode is not None
+            or not val.startswith("/")
+            or " " in val
+        ):
+            menu.hide()
+            return
+        await menu.set_items(match_commands(val[1:]))
+
+    async def on_slash_menu_picked(self, event: SlashMenu.Picked) -> None:
+        prompt_input = self.query_one("#prompt", Input)
+        self._record_history(f"/{event.spec.name}")
+        prompt_input.value = ""
+        self.query_one("#slash-menu", SlashMenu).hide()
+        prompt_input.focus()
+        await self._execute_slash_command(event.spec.name, [])
+
+    async def on_option_picker_selected(self, event: OptionPicker.Selected) -> None:
+        await self._handle_picker_select(event.option_id)
+
+    def on_usage_panel_closed(self, event: UsagePanel.Closed) -> None:
+        self.query_one("#usage-panel", UsagePanel).hide()
+        self.query_one("#prompt", Input).focus()
+
+    async def _post_notice(self, text: str) -> None:
+        transcript = self.query_one("#transcript", VerticalScroll)
+        await transcript.mount(Static(text, markup=False, classes="system-notice"))
+        self._scroll_to_bottom(force=True)
+
+    def _close_picker(self) -> None:
+        self._picker_mode = None
+        self.query_one("#option-picker", OptionPicker).hide()
+        prompt_input = self.query_one("#prompt", Input)
+        prompt_input.focus()
+
+    def _session_store(self) -> SessionStore:
+        if self.session.store is not None:
+            return SessionStore(self.session.store.directory)
+        return SessionStore()
+
+    async def _open_settings_picker(self) -> None:
+        self._picker_mode = "settings"
+        options = [
+            PickerOption(
+                id="permissions",
+                label="permissions",
+                meta=self.session.permissions.mode,
+            ),
+            PickerOption(
+                id="theme",
+                label="theme",
+                meta=self.theme,
+            ),
+        ]
+        await self.query_one("#option-picker", OptionPicker).show_options(
+            "settings",
+            options,
+            hint="↑/↓ move · enter open · esc close",
+        )
+
+    async def _open_permissions_picker(self) -> None:
+        self._picker_mode = "settings:permissions"
+        current = self.session.permissions.mode
+        options = [
+            PickerOption(
+                id="ask",
+                label="ask",
+                meta="prompt before each bash command",
+                active=(current == "ask"),
+            ),
+            PickerOption(
+                id="auto",
+                label="auto",
+                meta="run bash commands without prompting",
+                active=(current == "auto"),
+            ),
+        ]
+        await self.query_one("#option-picker", OptionPicker).show_options(
+            "settings · permissions",
+            options,
+            hint="↑/↓ move · enter select · esc back",
+        )
+
+    async def _open_theme_picker(self) -> None:
+        self._picker_mode = "settings:theme"
+        names = [DEFAULT_THEME.name] + sorted(
+            n for n in self._shunya_themes if n != DEFAULT_THEME.name
+        )
+        options = [
+            PickerOption(
+                id=name,
+                label=name,
+                active=(name == self.theme),
+            )
+            for name in names
+        ]
+        await self.query_one("#option-picker", OptionPicker).show_options(
+            "settings · theme",
+            options,
+            hint="↑/↓ move · enter select · esc back",
+        )
+
+    async def _open_model_picker(self) -> None:
+        if self.session.model not in self._known_models:
+            self._known_models.append(self.session.model)
+        self._picker_mode = "model"
+        options = [
+            PickerOption(
+                id=name,
+                label=name,
+                active=(name == self.session.model),
+            )
+            for name in self._known_models
+        ]
+        await self.query_one("#option-picker", OptionPicker).show_options(
+            "model",
+            options,
+            hint="↑/↓ move · enter select · esc close",
+        )
+
+    async def _open_resume_picker(self) -> None:
+        store = self._session_store()
+        sessions = store.list_sessions(cwd=self.session.cwd, limit=20)
+        title = "resume session"
+        if not sessions:
+            sessions = store.list_sessions(cwd=None, limit=20)
+            title = "resume session (all directories)"
+        if not sessions:
+            await self._post_notice("No saved sessions found.")
+            return
+        current_id = self.session.store.session_id if self.session.store else None
+        self._picker_mode = "resume"
+        options = [
+            PickerOption(
+                id=s.id,
+                label=f"{s.id}  {s.title}",
+                meta=s.updated_at[:16].replace("T", " ") if s.updated_at else "",
+                active=(s.id == current_id),
+            )
+            for s in sessions
+        ]
+        await self.query_one("#option-picker", OptionPicker).show_options(
+            title,
+            options,
+            hint="↑/↓ move · enter resume · esc close",
+        )
+
+    async def _handle_picker_cancel(self) -> None:
+        if self._picker_mode in ("settings:permissions", "settings:theme"):
+            await self._open_settings_picker()
+        else:
+            self._close_picker()
+
+    async def _handle_picker_select(self, option_id: str) -> None:
+        mode = self._picker_mode
+        if mode == "settings":
+            if option_id == "permissions":
+                await self._open_permissions_picker()
+            elif option_id == "theme":
+                await self._open_theme_picker()
+            return
+
+        if mode == "settings:permissions":
+            parsed = parse_permission_mode(option_id)
+            if parsed is not None:
+                self.session.permissions.mode = parsed
+                self._close_picker()
+            return
+
+        if mode == "settings:theme":
+            if option_id in self._shunya_themes:
+                self.theme = option_id
+                self._close_picker()
+            return
+
+        if mode == "model":
+            self.session.model = option_id
+            self._render_chrome()
+            self._close_picker()
+            return
+
+        if mode == "resume":
+            self._close_picker()
+            await self._resume_session(option_id)
+
+    async def _resume_session(self, ref: str) -> None:
+        store = self._session_store()
+        try:
+            loaded = store.load(ref)
+        except SessionError as exc:
+            await self._post_notice(str(exc))
+            return
+
+        active_store = self.session.store
+        self.session = AgentSession.from_loaded(
+            loaded,
+            client=self.session.client,
+            model=loaded.model or self.session.model,
+            cwd=self.session.cwd,
+            tools_enabled=self.session.tools_enabled,
+            permissions=self.session.permissions,
+            max_turns=self.session.max_turns,
+            store=active_store,
+        )
+        self._history = []
+        self._history_index = None
+        self._history_draft = ""
+        self._resume_tool_meta = loaded.tool_meta
+        await self.query_one("#transcript", VerticalScroll).remove_children()
+        self._render_chrome()
+        await self._replay_history()
+
+    async def _execute_slash_command(self, name: str, args: list[str]) -> None:
+        if name == "new":
+            self.action_clear()
+            return
+        if name == "exit":
+            self.exit()
+            return
+        if name == "usage":
+            self.query_one("#usage-panel", UsagePanel).show_usage(
+                self.session, self._context_window
+            )
+            return
+        if name == "model":
+            if not args:
+                await self._open_model_picker()
+                return
+            new_model = " ".join(args).strip()
+            if not new_model:
+                await self._post_notice("Usage: /model <name>")
+                return
+            self.session.model = new_model
+            if new_model not in self._known_models:
+                self._known_models.append(new_model)
+            self._render_chrome()
+            return
+        if name == "resume":
+            if not args:
+                await self._open_resume_picker()
+                return
+            await self._resume_session(args[0])
+            return
+        if name == "settings":
+            if not args:
+                await self._open_settings_picker()
+                return
+            key = args[0].lower()
+            if key == "permissions":
+                if len(args) < 2:
+                    await self._open_permissions_picker()
+                    return
+                parsed = parse_permission_mode(args[1])
+                if parsed is None:
+                    await self._post_notice("Usage: /settings permissions ask|auto")
+                    return
+                self.session.permissions.mode = parsed
+                return
+            if key == "theme":
+                if len(args) < 2:
+                    await self._open_theme_picker()
+                    return
+                target = args[1]
+                if target not in self._shunya_themes:
+                    await self._post_notice(f"Unknown theme: {target}")
+                    return
+                self.theme = target
+                return
+            await self._post_notice(
+                f"Unknown setting: {key} (available: permissions, theme)"
+            )
+            return
+        await self._post_notice(f"Unknown command: /{name}")
+
     async def on_input_submitted(self, event: Input.Submitted) -> None:
         prompt = event.value.strip()
         if self._busy:
@@ -1029,10 +1435,16 @@ class ShunyaApp(App[None]):
             event.input.value = ""
             return
 
-        if not self._history or self._history[-1] != prompt:
-            self._history.append(prompt)
-        self._history_index = None
-        self._history_draft = ""
+        parsed = parse_slash_command(prompt)
+        if parsed is not None:
+            self._record_history(prompt)
+            event.input.value = ""
+            self.query_one("#slash-menu", SlashMenu).hide()
+            await self._execute_slash_command(parsed[0], parsed[1])
+            return
+
+        self._record_history(prompt)
+        self.query_one("#slash-menu", SlashMenu).hide()
 
         event.input.value = ""
         event.input.disabled = True
@@ -1370,6 +1782,9 @@ class ShunyaApp(App[None]):
     def action_clear(self) -> None:
         if self._busy:
             return
+        self.query_one("#slash-menu", SlashMenu).hide()
+        self.query_one("#usage-panel", UsagePanel).hide()
+        self._close_picker()
         self.query_one("#transcript", VerticalScroll).remove_children()
         self.session.reset()
         self._reset_turn_state()

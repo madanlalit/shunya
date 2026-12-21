@@ -24,6 +24,11 @@ from shunya.core.agent import (
 )
 from shunya.core.client import APIError, LLMClient
 from shunya.config import ConfigError, LLMConfig
+from shunya.core.commands import (
+    format_usage,
+    parse_permission_mode,
+    parse_slash_command,
+)
 from shunya.core.permissions import ApprovalDecision, ApprovalRequest, PermissionGate
 from shunya.core.sessions import (
     LoadedSession,
@@ -145,7 +150,49 @@ async def run_headless(session: AgentSession, prompt: str) -> int:
     return 0
 
 
-async def run_repl(session: AgentSession, *, resumed_id: str | None = None) -> int:
+def _repl_settings_picker(session: AgentSession) -> None:
+    """Interactive numbered settings picker for the plain REPL."""
+    err_console.print("[bold]Settings:[/]")
+    err_console.print(f"  [1] permissions  ({escape(session.permissions.mode)})")
+    err_console.print("  [2] theme        (TUI only)")
+    try:
+        choice = err_console.input(
+            "[dim]Select setting (Enter to cancel): [/]"
+        ).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        err_console.print()
+        return
+    if choice in ("1", "permissions"):
+        err_console.print("[bold]Permissions:[/]")
+        err_console.print(
+            f"  [1] ask   prompt before each bash command"
+            f"{' (active)' if session.permissions.mode == 'ask' else ''}"
+        )
+        err_console.print(
+            f"  [2] auto  run bash commands without prompting"
+            f"{' (active)' if session.permissions.mode == 'auto' else ''}"
+        )
+        try:
+            pick = err_console.input("[dim]Select mode (Enter to cancel): [/]").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            err_console.print()
+            return
+        if pick in ("1", "ask"):
+            session.permissions.mode = "ask"
+            err_console.print("[dim]permissions: ask[/]")
+        elif pick in ("2", "auto"):
+            session.permissions.mode = "auto"
+            err_console.print("[dim]permissions: auto[/]")
+    elif choice in ("2", "theme"):
+        err_console.print("[dim]Theme switching is available in the TUI (--tui).[/]")
+
+
+async def run_repl(
+    session: AgentSession,
+    *,
+    resumed_id: str | None = None,
+    context_window: int = 128_000,
+) -> int:
     """Run the interactive terminal loop."""
     err_console.print(
         f"[bold cyan]shunya[/] · model=[green]{escape(session.model)}[/] "
@@ -164,6 +211,82 @@ async def run_repl(session: AgentSession, *, resumed_id: str | None = None) -> i
             return 0
 
         if not user_input:
+            continue
+
+        parsed_cmd = parse_slash_command(user_input)
+        if parsed_cmd is not None:
+            cmd_name, cmd_args = parsed_cmd
+            if cmd_name == "exit":
+                err_console.print("Bye.")
+                return 0
+            elif cmd_name == "new":
+                session.reset()
+                err_console.print("[dim]Started a new session.[/]")
+            elif cmd_name == "usage":
+                err_console.print(escape(format_usage(session, context_window)))
+            elif cmd_name == "model":
+                if not cmd_args:
+                    err_console.print(f"[dim]model: {escape(session.model)}[/]")
+                else:
+                    session.model = " ".join(cmd_args).strip()
+                    err_console.print(f"[dim]model: {escape(session.model)}[/]")
+            elif cmd_name == "resume":
+                store = (
+                    SessionStore(session.store.directory)
+                    if session.store is not None
+                    else SessionStore()
+                )
+                try:
+                    loaded = (
+                        store.load(cmd_args[0])
+                        if cmd_args
+                        else _pick_session(store, session.cwd)
+                    )
+                except SessionError as exc:
+                    err_console.print(f"[red]{escape(str(exc))}[/]")
+                    continue
+                if loaded is not None:
+                    session = AgentSession.from_loaded(
+                        loaded,
+                        client=session.client,
+                        model=loaded.model or session.model,
+                        cwd=session.cwd,
+                        tools_enabled=session.tools_enabled,
+                        permissions=session.permissions,
+                        max_turns=session.max_turns,
+                        store=session.store,
+                    )
+                    count = sum(1 for m in session.messages if m.get("role") != "system")
+                    err_console.print(
+                        f"[dim]resumed {escape(loaded.id)} · {count} messages[/]"
+                    )
+            elif cmd_name == "settings":
+                if not cmd_args:
+                    _repl_settings_picker(session)
+                elif cmd_args[0].lower() == "permissions":
+                    if len(cmd_args) < 2:
+                        err_console.print(
+                            f"[dim]permissions: {escape(session.permissions.mode)}[/]"
+                        )
+                    else:
+                        parsed_mode = parse_permission_mode(cmd_args[1])
+                        if parsed_mode is None:
+                            err_console.print(
+                                "[dim]Usage: /settings permissions ask|auto[/]"
+                            )
+                        else:
+                            session.permissions.mode = parsed_mode
+                            err_console.print(f"[dim]permissions: {parsed_mode}[/]")
+                elif cmd_args[0].lower() == "theme":
+                    err_console.print(
+                        "[dim]Theme switching is available in the TUI (--tui).[/]"
+                    )
+                else:
+                    err_console.print(
+                        f"[dim]Unknown setting: {escape(cmd_args[0])} (available: permissions, theme)[/]"
+                    )
+            else:
+                err_console.print(f"[dim]Unknown command: /{escape(cmd_name)}[/]")
             continue
 
         err_console.print()
@@ -352,6 +475,7 @@ async def _amain(args: argparse.Namespace) -> int:
             return await run_repl(
                 session,
                 resumed_id=loaded.id if loaded is not None else None,
+                context_window=config.context_window,
             )
         except APIError as exc:
             err_console.print(f"[red]Error: {escape(str(exc))}[/]")
