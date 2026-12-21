@@ -13,7 +13,7 @@ class ThinkingBlock(Static):
         width: 1fr;
         height: auto;
         margin: 1 0 0 0;
-        padding: 0 2;
+        padding: 0 1;
         background: transparent;
         color: $text-muted;
         text-style: italic;

@@ -9,7 +9,7 @@ Screen {
 #shell {
     width: 100%;
     height: 100%;
-    padding: 0 2;
+    padding: 0;
     layout: vertical;
     background: $background;
 }
@@ -26,7 +26,7 @@ Screen {
 #chat-header {
     height: 2;
     width: 100%;
-    padding: 0;
+    padding: 0 1;
     align-vertical: middle;
     background: transparent;
     border-bottom: solid $shunya-rule;
@@ -52,17 +52,13 @@ Screen {
 #transcript {
     height: 1fr;
     padding: 0 0 1 0;
-    scrollbar-size-vertical: 1;
-    scrollbar-background: transparent;
-    scrollbar-color: $shunya-rule;
-    scrollbar-color-hover: $shunya-prompt-border;
-    scrollbar-color-active: $text-muted;
+    scrollbar-size-vertical: 0;
 }
 
 .user-message {
     height: auto;
     margin: 1 0 0 0;
-    padding: 1 2;
+    padding: 1 1;
     background: $shunya-user-bg;
     border: none;
 }
@@ -106,14 +102,14 @@ Screen {
 .thought {
     width: 1fr;
     height: 1;
-    padding: 0 2;
+    padding: 0 1;
     color: $text-muted;
 }
 
 .assistant-body {
     height: auto;
     margin: 1 0 0 0;
-    padding: 1 2 0 2;
+    padding: 1 1 0 1;
     background: transparent;
     color: $foreground 92%;
 }
@@ -122,14 +118,14 @@ Screen {
     width: 1fr;
     height: auto;
     margin: 0;
-    padding: 0 2;
+    padding: 0 1;
     color: $warning;
 }
 
 .system-notice {
     height: auto;
     margin: 1 0 0 0;
-    padding: 1 2;
+    padding: 1 1;
     background: transparent;
     border-left: solid $shunya-rule;
     color: $text-muted;
@@ -139,7 +135,7 @@ Screen {
     width: 100%;
     height: 1;
     margin: 1 0 0 0;
-    padding: 0 2;
+    padding: 0 1;
     color: $text-muted;
 }
 
@@ -266,7 +262,7 @@ ShunyaMarkdown MarkdownTableContent > .header {
 /* ── Turn status ─────────────────────────────────────────── */
 #turn-status {
     height: 1;
-    padding: 0;
+    padding: 0 1;
     margin: 0;
     align-vertical: middle;
     display: none;
@@ -311,7 +307,7 @@ ShunyaMarkdown MarkdownTableContent > .header {
     width: 100%;
     height: 3;
     margin: 0;
-    padding: 0 2;
+    padding: 0 1;
     align-vertical: middle;
     background: $panel;
     border: solid $shunya-prompt-border;
@@ -357,7 +353,7 @@ Screen.theme-native-accent #input-panel:focus-within {
 #footer-bar {
     height: 1;
     width: 100%;
-    padding: 0;
+    padding: 0 1;
     margin: 0;
     background: transparent;
 }

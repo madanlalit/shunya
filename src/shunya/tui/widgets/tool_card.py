@@ -24,7 +24,7 @@ class ToolCallCard(Vertical):
         width: 1fr;
         height: auto;
         margin: 1 0 0 0;
-        padding: 1 2;
+        padding: 1 1;
         background: $shunya-code-bg;
         border: none;
     }
