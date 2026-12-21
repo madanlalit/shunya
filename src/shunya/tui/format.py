@@ -71,6 +71,19 @@ def context_accent(ratio: float) -> str:
     return "$primary"
 
 
+def context_battery(used: int, window: int, width: int = 6) -> Content:
+    """Compact block battery gauge for the header."""
+    if window <= 0 or used <= 0:
+        return Content.assemble(("░" * width, "$shunya-rule"))
+    ratio = context_ratio(used, window)
+    filled = max(1, min(width, int(round(ratio * width))))
+    empty = width - filled
+    parts: list[tuple[str, str]] = [("█" * filled, context_accent(ratio))]
+    if empty:
+        parts.append(("░" * empty, "$shunya-rule"))
+    return Content.assemble(*parts)
+
+
 def context_readout(used: int, window: int) -> Content:
     """Minimal tabular context usage readout."""
     ratio = context_ratio(used, window)

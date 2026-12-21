@@ -10,7 +10,14 @@ from textual.message import Message
 from textual.widgets import Label, Static
 
 from shunya.core.agent import AgentSession
-from shunya.tui.format import context_accent, context_bar, context_ratio, fmt_tokens
+from shunya.tui.format import (
+    context_accent,
+    context_bar,
+    context_battery,
+    context_ratio,
+    context_readout,
+    fmt_tokens,
+)
 
 class UsagePanel(Vertical):
     """Polished dismissible usage card docked above the input panel."""
@@ -156,3 +163,41 @@ class UsagePanel(Vertical):
     def on_click(self, event: events.Click) -> None:
         event.stop()
         self.post_message(self.Closed())
+
+
+class ContextRing(Static):
+    """Interactive filling-circle context gauge that reveals readout on hover."""
+
+    class Clicked(Message):
+        """Posted when the user clicks the context ring."""
+
+    def __init__(self, *, id: str | None = None, classes: str | None = None) -> None:
+        super().__init__("", id=id, classes=classes)
+        self._used = 0
+        self._window = 128_000
+        self._hovered = False
+
+    def set_usage(self, used: int, window: int) -> None:
+        self._used = used
+        self._window = window
+        self._refresh_label()
+
+    def _refresh_label(self) -> None:
+        gauge = context_battery(self._used, self._window)
+        if not self._hovered:
+            self.update(gauge)
+            return
+        readout = context_readout(self._used, self._window)
+        self.update(Content.assemble(readout, "  ", gauge))
+
+    def on_enter(self, event: events.Enter) -> None:
+        self._hovered = True
+        self._refresh_label()
+
+    def on_leave(self, event: events.Leave) -> None:
+        self._hovered = False
+        self._refresh_label()
+
+    def on_click(self, event: events.Click) -> None:
+        event.stop()
+        self.post_message(self.Clicked())

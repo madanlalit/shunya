@@ -13,21 +13,24 @@ from shunya.config import SHUNYA_HOME, THEMES_DIR
 
 # Graphite monochrome: layered neutrals with a single bright ink.
 FG = "#ededf0"
-FG_SECONDARY = "#b9b9c0"
-MUTED = "#6f6f78"
+FG_SECONDARY = "#c4c4cc"
+MUTED = "#8a8a94"
 ACCENT = "#d6d6dd"
-STEEL = "#9a9aa3"
-SAGE = "#b0b0b8"
-ERROR_INK = "#f5f5f8"
-PROMPT_BORDER = "#5c5c66"
+STEEL = "#a0a0aa"
+SAGE = "#8fb098"
+AMBER = "#c9a86a"
+CORAL = "#d47a7a"
+PROMPT_BORDER = "#5a5a66"
 PROMPT_BORDER_ACTIVE = "ansi_default"
 CODE_FG = "#e6e6eb"
-RULE = "#3f3f47"
-QUOTE_RULE = "#4a4a52"
-USER_BG = "#141417"
-ASSISTANT_BG = "#18181b"
-CODE_BG = "#202024"
-INLINE_CODE_BG = "#2a2a2f"
+RULE = "#45454f"
+QUOTE_RULE = "#52525e"
+USER_BG = "#26262c"
+ASSISTANT_BG = "#1e1e22"
+CODE_BG = "#24242a"
+INLINE_CODE_BG = "#34343e"
+ERROR_BG = "#2d2022"
+ERROR_HOVER_BG = "#3a272a"
 
 # Custom CSS variables and their defaults. Themes can override these
 # via a `[theme.variables]` table.
@@ -41,6 +44,8 @@ THEME_VARIABLE_DEFAULTS = {
     "shunya-assistant-bg": ASSISTANT_BG,
     "shunya-code-bg": CODE_BG,
     "shunya-inline-code-bg": INLINE_CODE_BG,
+    "shunya-error-bg": ERROR_BG,
+    "shunya-error-hover-bg": ERROR_HOVER_BG,
 }
 
 DEFAULT_THEME = Theme(
@@ -53,9 +58,9 @@ DEFAULT_THEME = Theme(
     surface="ansi_default",
     panel="ansi_default",
     boost="ansi_default",
-    error=ERROR_INK,
+    error=CORAL,
     success=SAGE,
-    warning=ACCENT,
+    warning=AMBER,
     dark=True,
     ansi=True,
     variables={

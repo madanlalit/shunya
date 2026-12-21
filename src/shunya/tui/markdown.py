@@ -45,12 +45,12 @@ class ShunyaCodeBlock(MarkdownFence):
 
     DEFAULT_CSS = """
     ShunyaCodeBlock {
-        padding: 0;
+        padding: 1 2;
         margin: 0 0 1 0;
         overflow: hidden hidden;
         width: 1fr;
         height: auto;
-        background: $foreground 3%;
+        background: $shunya-code-bg;
         border: none;
         border-left: solid $shunya-rule;
         color: $foreground;
@@ -59,8 +59,9 @@ class ShunyaCodeBlock(MarkdownFence):
     ShunyaCodeBlock > .code-header {
         height: 1;
         width: 100%;
-        padding: 0 1;
-        background: $foreground 3%;
+        padding: 0;
+        margin: 0 0 1 0;
+        background: transparent;
         border-bottom: none;
     }
 
@@ -95,7 +96,7 @@ class ShunyaCodeBlock(MarkdownFence):
     }
 
     ShunyaCodeBlock > .code-scroll > #code-content {
-        padding: 0 1 0 1;
+        padding: 0;
         width: auto;
         min-width: 100%;
         color: $foreground;

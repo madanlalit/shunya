@@ -40,7 +40,6 @@ from shunya.core.permissions import ApprovalDecision, ApprovalRequest
 from shunya.core.sessions import SessionError, SessionStore, ToolReplayMeta
 from shunya.core.tools import ToolResult
 from shunya.tui.format import (
-    context_readout,
     fmt_elapsed,
     fmt_elapsed_precise,
     fmt_tokens,
@@ -57,6 +56,7 @@ from shunya.tui.themes import (
 )
 from shunya.tui.widgets import (
     ApprovalBar,
+    ContextRing,
     OptionPicker,
     PickerOption,
     SlashMenu,
@@ -185,7 +185,7 @@ class ShunyaApp(App[None]):
             with Vertical(id="chat-panel"):
                 with Horizontal(id="chat-header"):
                     yield Static(id="header-workspace")
-                    yield Static(id="header-context")
+                    yield ContextRing(id="header-context")
                 yield VerticalScroll(id="transcript")
                 with Horizontal(id="turn-status"):
                     yield Static(id="turn-left")
@@ -1069,11 +1069,21 @@ class ShunyaApp(App[None]):
 
         self._update_context_usage(extra=step_est_tokens)
 
+    def on_context_ring_clicked(self, event: ContextRing.Clicked) -> None:
+        panel = self.query_one("#usage-panel", UsagePanel)
+        if panel.is_open:
+            panel.hide()
+            self.query_one("#prompt", Input).focus()
+        else:
+            self.query_one("#slash-menu", SlashMenu).hide()
+            self._close_picker()
+            panel.show_usage(self.session, self._context_window)
+
     def _update_context_usage(self, extra: int = 0) -> None:
         last = self.session.last_usage
         used = last.prompt_tokens + last.completion_tokens + extra
-        self.query_one("#header-context", Static).update(
-            context_readout(used=used, window=self._context_window)
+        self.query_one("#header-context", ContextRing).set_usage(
+            used=used, window=self._context_window
         )
 
     def _scroll_to_bottom(self, *, force: bool = False) -> None:

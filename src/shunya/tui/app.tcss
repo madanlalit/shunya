@@ -9,24 +9,24 @@ Screen {
 #shell {
     width: 100%;
     height: 100%;
-    padding: 0;
+    padding: 0 2;
     layout: vertical;
     background: $background;
 }
 
-/* ── Conversation panel ──────────────────────────────────── */
+/* ── Conversation area ───────────────────────────────────── */
 #chat-panel {
     width: 100%;
     height: 1fr;
     layout: vertical;
-    background: $panel;
-    border: solid $shunya-prompt-border;
+    background: transparent;
+    border: none;
 }
 
 #chat-header {
     height: 2;
     width: 100%;
-    padding: 0 2;
+    padding: 0;
     align-vertical: middle;
     background: transparent;
     border-bottom: solid $shunya-rule;
@@ -40,24 +40,30 @@ Screen {
 #header-context {
     width: auto;
     height: 1;
+    padding: 0;
+    color: $text-muted;
+}
+
+#header-context:hover {
+    color: $foreground;
 }
 
 /* ── Transcript ──────────────────────────────────────────── */
 #transcript {
     height: 1fr;
-    padding: 0 2 1 2;
+    padding: 0 0 1 0;
     scrollbar-size-vertical: 1;
     scrollbar-background: transparent;
-    scrollbar-color: $foreground 15%;
-    scrollbar-color-hover: $foreground 30%;
-    scrollbar-color-active: $foreground 60%;
+    scrollbar-color: $shunya-rule;
+    scrollbar-color-hover: $shunya-prompt-border;
+    scrollbar-color-active: $text-muted;
 }
 
 .user-message {
     height: auto;
     margin: 1 0 0 0;
     padding: 1 2;
-    background: $foreground 6%;
+    background: $shunya-user-bg;
     border: none;
 }
 
@@ -73,7 +79,7 @@ Screen {
 
 .assistant-message {
     height: auto;
-    margin: 1 0 0 0;
+    margin: 0;
     padding: 0;
     background: transparent;
 }
@@ -100,12 +106,14 @@ Screen {
 .thought {
     width: 1fr;
     height: 1;
+    padding: 0 2;
     color: $text-muted;
 }
 
 .assistant-body {
     height: auto;
-    padding: 0;
+    margin: 1 0 0 0;
+    padding: 1 2 0 2;
     background: transparent;
     color: $foreground 92%;
 }
@@ -114,13 +122,14 @@ Screen {
     width: 1fr;
     height: auto;
     margin: 0;
+    padding: 0 2;
     color: $warning;
 }
 
 .system-notice {
     height: auto;
     margin: 1 0 0 0;
-    padding: 0 1 0 1;
+    padding: 1 2;
     background: transparent;
     border-left: solid $shunya-rule;
     color: $text-muted;
@@ -129,7 +138,8 @@ Screen {
 .assistant-meta {
     width: 100%;
     height: 1;
-    margin: 0;
+    margin: 1 0 0 0;
+    padding: 0 2;
     color: $text-muted;
 }
 
@@ -137,7 +147,7 @@ Screen {
     height: auto;
     margin: 1 0 0 0;
     padding: 0 1 0 1;
-    background: $error 8%;
+    background: $shunya-error-bg;
     border-left: solid $error;
 }
 
@@ -166,28 +176,28 @@ ShunyaMarkdown {
 }
 
 ShunyaMarkdown MarkdownHeader {
-    margin: 1 0 0 0;
+    margin: 0 0 1 0;
 }
 
 ShunyaMarkdown MarkdownH1 {
     content-align: left top;
-    margin: 1 0 0 0;
+    margin: 0 0 1 0;
     text-style: bold;
     border-bottom: solid $shunya-rule;
 }
 
 ShunyaMarkdown MarkdownH2 {
     content-align: left top;
-    margin: 1 0 0 0;
+    margin: 0 0 1 0;
     text-style: bold;
     color: $foreground;
 }
 
 ShunyaMarkdown MarkdownH3 {
     content-align: left top;
-    margin: 1 0 0 0;
+    margin: 0 0 1 0;
     text-style: bold;
-    color: $foreground 85%;
+    color: $text-secondary;
 }
 
 ShunyaMarkdown > MarkdownParagraph {
@@ -227,9 +237,10 @@ ShunyaMarkdown MarkdownHorizontalRule {
     border-bottom: solid $shunya-rule;
 }
 
-ShunyaMarkdown MarkdownBlock:dark > .code_inline {
-    background: $foreground 8%;
-    color: $shunya-code-fg;
+/* Textual 8.2.8 drops opaque inline-code backgrounds under partial=True on
+   transparent/ansi surfaces, so use a distinct quiet foreground ink. */
+#transcript ShunyaMarkdown MarkdownBlock > .code_inline {
+    color: $warning;
 }
 
 ShunyaMarkdown MarkdownBlock:light > .code_inline {
@@ -255,7 +266,7 @@ ShunyaMarkdown MarkdownTableContent > .header {
 /* ── Turn status ─────────────────────────────────────────── */
 #turn-status {
     height: 1;
-    padding: 0 2;
+    padding: 0;
     margin: 0;
     align-vertical: middle;
     display: none;
@@ -346,7 +357,7 @@ Screen.theme-native-accent #input-panel:focus-within {
 #footer-bar {
     height: 1;
     width: 100%;
-    padding: 0 2;
+    padding: 0;
     margin: 0;
     background: transparent;
 }

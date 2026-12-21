@@ -3,10 +3,11 @@
 from shunya.tui.widgets.approval import ApprovalBar
 from shunya.tui.widgets.menus import OptionPicker, PickerOption, SlashMenu
 from shunya.tui.widgets.tool_card import ToolCallCard
-from shunya.tui.widgets.usage import UsagePanel
+from shunya.tui.widgets.usage import ContextRing, UsagePanel
 
 __all__ = [
     "ApprovalBar",
+    "ContextRing",
     "OptionPicker",
     "PickerOption",
     "SlashMenu",
