@@ -188,7 +188,7 @@ class ContextRing(Static):
             self.update(gauge)
             return
         readout = context_readout(self._used, self._window)
-        self.update(Content.assemble(readout, "  ", gauge))
+        self.update(Content.assemble(gauge, "  ", readout))
 
     def on_enter(self, event: events.Enter) -> None:
         self._hovered = True

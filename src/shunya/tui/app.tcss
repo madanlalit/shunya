@@ -23,31 +23,6 @@ Screen {
     border: none;
 }
 
-#chat-header {
-    height: 2;
-    width: 100%;
-    padding: 0 1;
-    align-vertical: middle;
-    background: transparent;
-    border-bottom: solid $shunya-rule;
-}
-
-#header-workspace {
-    width: 1fr;
-    height: 1;
-}
-
-#header-context {
-    width: auto;
-    height: 1;
-    padding: 0;
-    color: $text-muted;
-}
-
-#header-context:hover {
-    color: $foreground;
-}
-
 /* ── Transcript ──────────────────────────────────────────── */
 #transcript {
     height: 1fr;
@@ -313,10 +288,26 @@ Screen.theme-native-accent #input-panel:focus-within {
     background: transparent;
 }
 
-#footer-hint {
+#footer-workspace {
+    width: auto;
+    height: 1;
+    margin: 0 2 0 0;
+}
+
+#footer-context {
+    width: auto;
+    height: 1;
+    padding: 0;
+    color: $text-muted;
+}
+
+#footer-context:hover {
+    color: $foreground;
+}
+
+#footer-spacer {
     width: 1fr;
     height: 1;
-    color: $text-muted;
 }
 
 #footer-model {
@@ -326,6 +317,6 @@ Screen.theme-native-accent #input-panel:focus-within {
 }
 
 /* ── Narrow terminals ────────────────────────────────────── */
-Screen.narrow #header-workspace {
+Screen.narrow #footer-workspace {
     display: none;
 }

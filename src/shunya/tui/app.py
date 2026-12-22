@@ -177,7 +177,7 @@ class ShunyaApp(App[None]):
 
     def _render_chrome(self) -> None:
         self._sync_theme_accent_class()
-        self.query_one("#header-workspace", Static).update(
+        self.query_one("#footer-workspace", Static).update(
             self._header_workspace_label()
         )
         mode = self.session.permissions.mode
@@ -191,9 +191,6 @@ class ShunyaApp(App[None]):
     def compose(self) -> ComposeResult:
         with Vertical(id="shell"):
             with Vertical(id="chat-panel"):
-                with Horizontal(id="chat-header"):
-                    yield Static(id="header-workspace")
-                    yield ContextRing(id="header-context")
                 yield ShunyaLogo(id="empty-state")
                 yield VerticalScroll(id="transcript", classes="hidden")
             yield ApprovalBar(id="approval-bar", classes="hidden")
@@ -204,7 +201,9 @@ class ShunyaApp(App[None]):
                 yield Static("›", id="prompt-glyph")
                 yield PromptInput(id="prompt", key_filter=self._handle_prompt_key)
             with Horizontal(id="footer-bar"):
-                yield Static("", id="footer-hint")
+                yield Static(id="footer-workspace")
+                yield ContextRing(id="footer-context")
+                yield Static("", id="footer-spacer")
                 yield Static("", id="footer-model")
 
     async def on_mount(self) -> None:
@@ -1195,7 +1194,7 @@ class ShunyaApp(App[None]):
             return
         last = self.session.last_usage
         used = last.prompt_tokens + last.completion_tokens + extra
-        self.query_one("#header-context", ContextRing).set_usage(
+        self.query_one("#footer-context", ContextRing).set_usage(
             used=used, window=self._context_window
         )
 
