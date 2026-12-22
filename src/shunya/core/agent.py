@@ -68,6 +68,13 @@ class CompactionFinished:
 
 
 @dataclass(frozen=True)
+class CompactionFailed:
+    """Emitted when automatic context compaction fails (turn continues)."""
+
+    error: str
+
+
+@dataclass(frozen=True)
 class RequestRetrying:
     """Emitted when an API request fails transiently and will be retried."""
 
@@ -83,6 +90,7 @@ AgentEvent = (
     | MaxTurnsReached
     | CompactionStarted
     | CompactionFinished
+    | CompactionFailed
     | RequestRetrying
 )
 
@@ -361,8 +369,10 @@ class AgentSession:
                 on_event(CompactionStarted())
             try:
                 result = await self.compact(manual=False)
-            except Exception:  # noqa: BLE001 - auto-compact failure shouldn't block turn
+            except Exception as exc:  # noqa: BLE001 - auto-compact failure shouldn't block turn
                 result = None
+                if on_event is not None:
+                    on_event(CompactionFailed(str(exc)))
             if result is not None and on_event is not None:
                 on_event(CompactionFinished(result))
 

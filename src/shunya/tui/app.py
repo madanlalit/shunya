@@ -27,6 +27,7 @@ from shunya.config import (
 from shunya.core.agent import (
     AgentEvent,
     AgentSession,
+    CompactionFailed,
     CompactionFinished,
     CompactionStarted,
     MaxTurnsReached,
@@ -76,6 +77,7 @@ FLUSH_INTERVAL = 0.05
 class _TurnWidgets:
     """Widgets belonging to a single in-flight assistant turn."""
 
+    user_message: Horizontal
     container: Vertical
     stream: Vertical
     body: ShunyaMarkdown | None
@@ -89,6 +91,7 @@ class _Turn:
     """Mutable state for a single in-flight assistant turn."""
 
     widgets: _TurnWidgets
+    prompt: str
     start: float
     phase: str = "thinking"
     step_text: str = ""
@@ -805,12 +808,11 @@ class ShunyaApp(App[None]):
         self._show_transcript()
 
         transcript = self.query_one("#transcript", VerticalScroll)
-        await transcript.mount(
-            Horizontal(
-                Static(prompt, markup=False, classes="user-text"),
-                classes="user-message",
-            )
+        user_message = Horizontal(
+            Static(prompt, markup=False, classes="user-text"),
+            classes="user-message",
         )
+        await transcript.mount(user_message)
 
         body = ShunyaMarkdown("", classes="assistant-body hidden")
         stream = Vertical(body, classes="assistant-stream")
@@ -820,11 +822,13 @@ class ShunyaApp(App[None]):
 
         self._turn = _Turn(
             widgets=_TurnWidgets(
+                user_message=user_message,
                 container=container,
                 stream=stream,
                 body=body,
                 meta=meta,
             ),
+            prompt=prompt,
             start=time.monotonic(),
         )
         self._set_input_status(
@@ -926,6 +930,12 @@ class ShunyaApp(App[None]):
                             f"{fmt_tokens(r.tokens_before)} → {fmt_tokens(r.tokens_after)}"
                         )
                         self._update_context_usage()
+                    elif isinstance(event, CompactionFailed):
+                        if self._turn is not None:
+                            self._turn.phase = "thinking"
+                        await self._post_notice(
+                            f"auto-compaction failed: {event.error}"
+                        )
                     elif isinstance(event, RequestRetrying):
                         if self._turn is not None:
                             self._turn.phase = (
@@ -1065,7 +1075,7 @@ class ShunyaApp(App[None]):
         try:
             await self._drain_events()
             turn = self._turn
-            if turn is None:
+            if turn is None or not self.is_running or not self.is_mounted:
                 return
             await self._flush_stream()
             if (
@@ -1083,30 +1093,42 @@ class ShunyaApp(App[None]):
             self._update_context_usage()
 
     async def _fail_turn(self, error: str) -> None:
+        restore_prompt: str | None = None
         try:
             await self._drain_events()
             turn = self._turn
             if turn is None:
                 return
             await self._flush_stream()
+            restore_prompt = turn.prompt
             if not turn.widgets.has_tool_cards:
                 await turn.widgets.container.remove()
+                await turn.widgets.user_message.remove()
             else:
                 turn.widgets.meta.update(Content.assemble(("failed", "$error")))
                 turn.widgets.meta.remove_class("hidden")
+            note = (
+                "rolled back from context — press Enter to retry"
+                if turn.widgets.has_tool_cards
+                else "not sent — press Enter to retry"
+            )
             await self.query_one("#transcript", VerticalScroll).mount(
                 Horizontal(
                     Static("×", classes="error-glyph"),
-                    Static(error, markup=False, classes="error-text"),
+                    Static(
+                        f"{error}\n({note})",
+                        markup=False,
+                        classes="error-text",
+                    ),
                     classes="error-message",
                 )
             )
             self._scroll_to_bottom()
         finally:
-            self._reset_turn_state()
+            self._reset_turn_state(restore_prompt=restore_prompt)
             self._update_context_usage()
 
-    def _reset_turn_state(self) -> None:
+    def _reset_turn_state(self, *, restore_prompt: str | None = None) -> None:
         self._turn = None
         self._worker = None
         self._event_queue.clear()
@@ -1114,11 +1136,16 @@ class ShunyaApp(App[None]):
         if self._approval_future is not None and not self._approval_future.done():
             self._approval_future.cancel()
         self._approval_future = None
+        if not self.is_running or not self.is_mounted:
+            return
         self.query_one("#approval-bar", ApprovalBar).hide()
         self._set_input_status(None, None)
         self.query_one("#input-panel", Horizontal).remove_class("busy")
         prompt_input = self.query_one("#prompt", PromptInput)
         prompt_input.disabled = False
+        if restore_prompt and not prompt_input.value.strip():
+            prompt_input.value = restore_prompt
+            prompt_input.cursor_to_end()
         prompt_input.focus()
 
     def _set_input_status(
@@ -1164,6 +1191,8 @@ class ShunyaApp(App[None]):
             panel.show_usage(self.session, self._context_window)
 
     def _update_context_usage(self, extra: int = 0) -> None:
+        if not self.is_running or not self.is_mounted:
+            return
         last = self.session.last_usage
         used = last.prompt_tokens + last.completion_tokens + extra
         self.query_one("#header-context", ContextRing).set_usage(

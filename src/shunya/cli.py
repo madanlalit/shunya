@@ -18,6 +18,7 @@ from rich.markup import escape
 from shunya.core.agent import (
     AgentEvent,
     AgentSession,
+    CompactionFailed,
     CompactionFinished,
     CompactionStarted,
     MaxTurnsReached,
@@ -82,6 +83,10 @@ def _log_event_stderr(event: AgentEvent, *, newline_before: bool = False) -> Non
         err_console.print(
             f"[dim]compacted {r.summarized_count} msgs "
             f"({r.tokens_before:,} → {r.tokens_after:,} tok)[/]"
+        )
+    elif isinstance(event, CompactionFailed):
+        err_console.print(
+            f"{prefix}[yellow]auto-compaction failed: {escape(event.error)}[/]"
         )
     elif isinstance(event, RequestRetrying):
         err_console.print(
@@ -245,7 +250,7 @@ async def run_repl(
                 err_console.print("[dim]compacting context…[/]")
                 try:
                     result = await session.compact(instructions)
-                except APIError as exc:
+                except (APIError, RuntimeError) as exc:
                     err_console.print(f"[red]Error: {escape(str(exc))}[/]")
                 else:
                     if result is None:
