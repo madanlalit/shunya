@@ -59,14 +59,15 @@ from shunya.tui.widgets import (
     ContextRing,
     OptionPicker,
     PickerOption,
+    ShunyaLogo,
     SlashMenu,
     ThinkingBlock,
     ToolCallCard,
     UsagePanel,
 )
+from shunya.tui.widgets.logo import SPINNER_FRAMES
 
 FLUSH_INTERVAL = 0.05
-SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
 
 @dataclass
@@ -188,7 +189,8 @@ class ShunyaApp(App[None]):
                 with Horizontal(id="chat-header"):
                     yield Static(id="header-workspace")
                     yield ContextRing(id="header-context")
-                yield VerticalScroll(id="transcript")
+                yield ShunyaLogo(id="empty-state")
+                yield VerticalScroll(id="transcript", classes="hidden")
             yield ApprovalBar(id="approval-bar", classes="hidden")
             yield UsagePanel(id="usage-panel", classes="hidden")
             yield OptionPicker(id="option-picker", classes="hidden")
@@ -226,10 +228,15 @@ class ShunyaApp(App[None]):
         self.set_interval(FLUSH_INTERVAL, self._flush_stream)
         self.set_interval(0.1, self._tick)
 
+    def _show_transcript(self) -> None:
+        self.query_one("#empty-state", ShunyaLogo).hide()
+        self.query_one("#transcript", VerticalScroll).remove_class("hidden")
+
     async def _replay_history(self) -> None:
         """Mount resumed conversation messages and collapsed tool cards."""
         if len(self.session.messages) <= 1:
             return
+        self._show_transcript()
         transcript = self.query_one("#transcript", VerticalScroll)
         active_stream: Vertical | None = None
         pending_commands: dict[str, deque[str]] = {}
@@ -481,6 +488,7 @@ class ShunyaApp(App[None]):
         self.query_one("#prompt", Input).focus()
 
     async def _post_notice(self, text: str) -> None:
+        self._show_transcript()
         transcript = self.query_one("#transcript", VerticalScroll)
         if "\n" in text:
             await transcript.mount(
@@ -772,6 +780,7 @@ class ShunyaApp(App[None]):
         event.input.value = ""
         event.input.disabled = True
         self.query_one("#input-panel", Horizontal).add_class("busy")
+        self._show_transcript()
 
         transcript = self.query_one("#transcript", VerticalScroll)
         await transcript.mount(
@@ -811,7 +820,7 @@ class ShunyaApp(App[None]):
         prompt_input = self.query_one("#prompt", Input)
         prompt_input.disabled = True
         self._set_input_status(
-            Content.assemble(("◌ ", "$primary"), ("compacting", "$text-muted"))
+            Content.assemble((f"{SPINNER_FRAMES[0]} ", "$primary"), ("compacting", "$text-muted"))
         )
         try:
             result = await self.session.compact(instructions)
@@ -1097,8 +1106,8 @@ class ShunyaApp(App[None]):
         turn = self._turn
         if turn is None:
             return
-        self._spinner_index = (self._spinner_index + 1) % len(SPINNER_FRAMES)
-        frame = SPINNER_FRAMES[self._spinner_index]
+        self._spinner_index += 1
+        frame = SPINNER_FRAMES[(self._spinner_index // 3) % len(SPINNER_FRAMES)]
         elapsed = time.monotonic() - turn.start
         turn_est_tokens = len(turn.total_text) // 4
         step_est_tokens = (len(turn.step_text) + len(turn.reasoning_text)) // 4
@@ -1153,7 +1162,10 @@ class ShunyaApp(App[None]):
         self.query_one("#slash-menu", SlashMenu).hide()
         self.query_one("#usage-panel", UsagePanel).hide()
         self._close_picker()
-        self.query_one("#transcript", VerticalScroll).remove_children()
+        transcript = self.query_one("#transcript", VerticalScroll)
+        transcript.remove_children()
+        transcript.add_class("hidden")
+        self.query_one("#empty-state", ShunyaLogo).show()
         self.session.reset()
         self._reset_turn_state()
         self._update_context_usage()
