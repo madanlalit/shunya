@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import math
+import random
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Self
 
 import httpx2
 
 from shunya.config import LLMConfig
+
+RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+DEFAULT_MAX_RETRIES = 3
+DEFAULT_RETRY_BASE_DELAY = 0.5
+DEFAULT_RETRY_MAX_DELAY = 10.0
 
 
 class APIError(RuntimeError):
@@ -52,9 +62,16 @@ class LLMClient:
         self,
         config: LLMConfig,
         http_client: httpx2.AsyncClient | None = None,
+        *,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        retry_base_delay: float = DEFAULT_RETRY_BASE_DELAY,
+        retry_max_delay: float = DEFAULT_RETRY_MAX_DELAY,
     ) -> None:
         self.config = config
         self._owns_http = http_client is None
+        self._max_retries = max(0, max_retries)
+        self._retry_base_delay = max(0.0, retry_base_delay)
+        self._retry_max_delay = max(0.0, retry_max_delay)
         self._http = http_client or httpx2.AsyncClient(
             base_url=config.base_url,
             headers={"Authorization": f"Bearer {config.api_key}"},
@@ -80,6 +97,7 @@ class LLMClient:
         tool_choice: str | dict[str, Any] | None = None,
         on_delta: Callable[[str], None] | None = None,
         on_reasoning: Callable[[str], None] | None = None,
+        on_retry: Callable[[int, int, float, str], None] | None = None,
     ) -> ModelResponse:
         """Send one chat completion request, streaming SSE when callbacks are set."""
         payload: dict[str, Any] = {
@@ -95,39 +113,93 @@ class LLMClient:
             payload["stream"] = True
             payload["stream_options"] = {"include_usage": True}
 
-        try:
-            if not streaming:
-                resp = await self._http.post("/chat/completions", json=payload)
-                resp.raise_for_status()
-                try:
-                    data = resp.json()
-                except ValueError as exc:
-                    raise APIError(
-                        f"Sarvam API returned invalid JSON: {exc}"
-                    ) from exc
-                return self._parse_response(data)
+        emitted = False
 
-            async with self._http.stream(
-                "POST",
-                "/chat/completions",
-                json=payload,
-                headers={"Accept": "text/event-stream"},
-            ) as resp:
-                if resp.is_error:
-                    await resp.aread()
+        def _wrap_callback(
+            cb: Callable[[str], None] | None,
+        ) -> Callable[[str], None] | None:
+            if cb is None:
+                return None
+
+            def _wrapped(chunk: str) -> None:
+                nonlocal emitted
+                emitted = True
+                cb(chunk)
+
+            return _wrapped
+
+        wrapped_delta = _wrap_callback(on_delta)
+        wrapped_reasoning = _wrap_callback(on_reasoning)
+
+        for attempt in range(self._max_retries + 1):
+            suffix = f" (after {attempt + 1} attempts)" if attempt > 0 else ""
+            try:
+                if not streaming:
+                    resp = await self._http.post("/chat/completions", json=payload)
                     resp.raise_for_status()
-                return await self._parse_stream(
-                    resp,
-                    on_delta=on_delta,
-                    on_reasoning=on_reasoning,
+                    try:
+                        data = resp.json()
+                    except ValueError as exc:
+                        raise APIError(
+                            f"Sarvam API returned invalid JSON: {exc}"
+                        ) from exc
+                    return self._parse_response(data)
+
+                async with self._http.stream(
+                    "POST",
+                    "/chat/completions",
+                    json=payload,
+                    headers={"Accept": "text/event-stream"},
+                ) as resp:
+                    if resp.is_error:
+                        await resp.aread()
+                        resp.raise_for_status()
+                    return await self._parse_stream(
+                        resp,
+                        on_delta=wrapped_delta,
+                        on_reasoning=wrapped_reasoning,
+                    )
+            except httpx2.HTTPStatusError as exc:
+                status = exc.response.status_code
+                can_retry = (
+                    status in RETRYABLE_STATUS_CODES
+                    and not emitted
+                    and attempt < self._max_retries
                 )
-        except httpx2.HTTPStatusError as exc:
-            detail = exc.response.text.strip()[:500]
-            raise APIError(
-                f"Sarvam API HTTP {exc.response.status_code}: {detail}"
-            ) from exc
-        except httpx2.RequestError as exc:
-            raise APIError(f"Network error talking to Sarvam API: {exc}") from exc
+                if can_retry:
+                    retry_after = _parse_retry_after(
+                        exc.response.headers.get("retry-after")
+                    )
+                    delay = _retry_delay(
+                        attempt,
+                        self._retry_base_delay,
+                        self._retry_max_delay,
+                        retry_after=retry_after,
+                    )
+                    if on_retry is not None:
+                        on_retry(attempt + 1, self._max_retries, delay, f"HTTP {status}")
+                    await asyncio.sleep(delay)
+                    continue
+                detail = exc.response.text.strip()[:500]
+                raise APIError(
+                    f"Sarvam API HTTP {status}: {detail}{suffix}"
+                ) from exc
+            except httpx2.RequestError as exc:
+                if not emitted and attempt < self._max_retries:
+                    delay = _retry_delay(
+                        attempt,
+                        self._retry_base_delay,
+                        self._retry_max_delay,
+                    )
+                    if on_retry is not None:
+                        on_retry(attempt + 1, self._max_retries, delay, "connection error")
+                    await asyncio.sleep(delay)
+                    continue
+                raise APIError(
+                    f"Network error talking to Sarvam API: {exc}{suffix}"
+                ) from exc
+
+        raise AssertionError("unreachable")
 
     @staticmethod
     def _parse_response(data: dict[str, Any]) -> ModelResponse:
@@ -152,6 +224,7 @@ class LLMClient:
         resp: httpx2.Response,
         on_delta: Callable[[str], None] | None = None,
         on_reasoning: Callable[[str], None] | None = None,
+        on_retry: Callable[[int, int, float, str], None] | None = None,
     ) -> ModelResponse:
         chunks: list[str] = []
         reasoning_chunks: list[str] = []
@@ -244,6 +317,38 @@ class LLMClient:
             finish_reason=finish_reason,
             reasoning="".join(reasoning_chunks),
         )
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    if not value:
+        return None
+    stripped = value.strip()
+    try:
+        seconds = float(stripped)
+    except ValueError:
+        try:
+            dt = parsedate_to_datetime(stripped)
+        except (TypeError, ValueError):
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0.0, (dt - datetime.now(timezone.utc)).total_seconds())
+    if not math.isfinite(seconds):
+        return None
+    return max(0.0, seconds)
+
+
+def _retry_delay(
+    attempt: int,
+    base_delay: float,
+    max_delay: float,
+    *,
+    retry_after: float | None = None,
+) -> float:
+    if retry_after is not None:
+        return min(max_delay, retry_after)
+    exp = min(max_delay, base_delay * (2**attempt))
+    return min(max_delay, exp * random.uniform(0.8, 1.2))
 
 
 def _extract_reasoning(mapping: dict[str, Any]) -> str:

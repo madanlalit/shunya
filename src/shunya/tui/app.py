@@ -30,6 +30,7 @@ from shunya.core.agent import (
     CompactionFinished,
     CompactionStarted,
     MaxTurnsReached,
+    RequestRetrying,
     ToolCallFinished,
     ToolCallStarted,
 )
@@ -904,6 +905,12 @@ class ShunyaApp(App[None]):
                             f"{fmt_tokens(r.tokens_before)} → {fmt_tokens(r.tokens_after)}"
                         )
                         self._update_context_usage()
+                    elif isinstance(event, RequestRetrying):
+                        if self._turn is not None:
+                            self._turn.phase = (
+                                f"retrying {event.attempt}/{event.max_retries} · "
+                                f"{event.reason} · {event.delay_s:.1f}s"
+                            )
             finally:
                 self._draining_events = False
 
@@ -1117,8 +1124,9 @@ class ShunyaApp(App[None]):
         if turn_est_tokens > 0:
             right_parts.extend([(" · ", "$text-muted"), (f"{fmt_tokens(turn_est_tokens)} tok", "$text-muted")])
         right_parts.extend([(" · ", "$text-muted"), ("esc stop", "$text-muted")])
+        phase_style = "$warning" if turn.phase.startswith("retrying") else "$text-muted"
         self._set_input_status(
-            Content.assemble((f"{frame} ", "$primary"), (phase, "$text-muted")),
+            Content.assemble((f"{frame} ", "$primary"), (phase, phase_style)),
             Content.assemble(*right_parts),
         )
 

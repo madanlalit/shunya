@@ -21,6 +21,7 @@ from shunya.core.agent import (
     CompactionFinished,
     CompactionStarted,
     MaxTurnsReached,
+    RequestRetrying,
     ToolCallFinished,
     ToolCallStarted,
 )
@@ -81,6 +82,11 @@ def _log_event_stderr(event: AgentEvent, *, newline_before: bool = False) -> Non
         err_console.print(
             f"[dim]compacted {r.summarized_count} msgs "
             f"({r.tokens_before:,} → {r.tokens_after:,} tok)[/]"
+        )
+    elif isinstance(event, RequestRetrying):
+        err_console.print(
+            f"{prefix}[yellow]{escape(event.reason)} — retrying "
+            f"({event.attempt}/{event.max_retries}) in {event.delay_s:.1f}s…[/]"
         )
 
 

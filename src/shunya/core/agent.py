@@ -67,12 +67,23 @@ class CompactionFinished:
     result: CompactionResult
 
 
+@dataclass(frozen=True)
+class RequestRetrying:
+    """Emitted when an API request fails transiently and will be retried."""
+
+    attempt: int
+    max_retries: int
+    delay_s: float
+    reason: str
+
+
 AgentEvent = (
     ToolCallStarted
     | ToolCallFinished
     | MaxTurnsReached
     | CompactionStarted
     | CompactionFinished
+    | RequestRetrying
 )
 
 
@@ -376,6 +387,12 @@ class AgentSession:
                 }
                 if on_reasoning is not None:
                     chat_kwargs["on_reasoning"] = on_reasoning
+                if on_event is not None:
+                    chat_kwargs["on_retry"] = (
+                        lambda attempt, max_retries, delay_s, reason: on_event(
+                            RequestRetrying(attempt, max_retries, delay_s, reason)
+                        )
+                    )
                 reply = await self.client.chat(**chat_kwargs)
                 turn_usage = _add_usage(turn_usage, reply.usage)
                 if reply.usage.prompt_tokens > 0 or reply.usage.total_tokens > 0:
