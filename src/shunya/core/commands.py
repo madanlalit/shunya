@@ -54,7 +54,6 @@ COMMANDS: tuple[CommandSpec, ...] = (
     CommandSpec(
         name="settings",
         description="Configure permissions and theme",
-        usage="[key [value]]",
         takes_args=True,
     ),
     CommandSpec(
