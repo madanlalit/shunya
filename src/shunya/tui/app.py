@@ -16,7 +16,7 @@ from textual import events, work
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
-from textual.widgets import Input, Rule, Static
+from textual.widgets import Rule, Static, TextArea
 from textual.worker import Worker
 
 from shunya.config import (
@@ -60,6 +60,7 @@ from shunya.tui.widgets import (
     ContextRing,
     OptionPicker,
     PickerOption,
+    PromptInput,
     ShunyaLogo,
     SlashMenu,
     ThinkingBlock,
@@ -198,7 +199,7 @@ class ShunyaApp(App[None]):
             yield SlashMenu(id="slash-menu", classes="hidden")
             with Horizontal(id="input-panel"):
                 yield Static("›", id="prompt-glyph")
-                yield Input(id="prompt")
+                yield PromptInput(id="prompt", key_filter=self._handle_prompt_key)
             with Horizontal(id="footer-bar"):
                 yield Static("", id="footer-hint")
                 yield Static("", id="footer-model")
@@ -225,7 +226,7 @@ class ShunyaApp(App[None]):
 
         self._render_chrome()
         await self._replay_history()
-        self.query_one("#prompt", Input).focus()
+        self.query_one("#prompt", PromptInput).focus()
         self.set_interval(FLUSH_INTERVAL, self._flush_stream)
         self.set_interval(0.1, self._tick)
 
@@ -334,9 +335,120 @@ class ShunyaApp(App[None]):
     def on_click(self, event: events.Click) -> None:
         if self.screen.get_selected_text():
             return
-        prompt = self.query_one("#prompt", Input)
+        prompt = self.query_one("#prompt", PromptInput)
         if not prompt.disabled and self.focused is not prompt:
             prompt.focus()
+
+    async def _handle_prompt_key(self, event: events.Key) -> bool:
+        """Intercept overlay navigation and prompt history keys inside PromptInput."""
+        usage_panel = self.query_one("#usage-panel", UsagePanel)
+        if usage_panel.is_open and event.key in ("escape", "enter"):
+            usage_panel.hide()
+            event.stop()
+            event.prevent_default()
+            return True
+
+        picker = self.query_one("#option-picker", OptionPicker)
+        if picker.is_open:
+            key = event.key
+            if key == "up":
+                picker.move(-1)
+                event.stop()
+                event.prevent_default()
+                return True
+            if key == "down":
+                picker.move(1)
+                event.stop()
+                event.prevent_default()
+                return True
+            if key == "enter":
+                opt = picker.selected()
+                event.stop()
+                event.prevent_default()
+                if opt is not None:
+                    await self._handle_picker_select(opt.id)
+                return True
+            if key == "escape":
+                event.stop()
+                event.prevent_default()
+                await self._handle_picker_cancel()
+                return True
+            return False
+
+        menu = self.query_one("#slash-menu", SlashMenu)
+        if menu.is_open:
+            key = event.key
+            if key == "up":
+                menu.move(-1)
+                event.stop()
+                event.prevent_default()
+                return True
+            if key == "down":
+                menu.move(1)
+                event.stop()
+                event.prevent_default()
+                return True
+            if key == "tab":
+                spec = menu.selected()
+                if spec is not None:
+                    prompt_input = self.query_one("#prompt", PromptInput)
+                    prompt_input.value = f"/{spec.name}" + (
+                        " " if spec.takes_args else ""
+                    )
+                    prompt_input.cursor_to_end()
+                    if spec.takes_args:
+                        menu.hide()
+                event.stop()
+                event.prevent_default()
+                return True
+            if key == "enter":
+                spec = menu.selected()
+                if spec is not None:
+                    prompt_input = self.query_one("#prompt", PromptInput)
+                    self._record_history(prompt_input.value.strip())
+                    prompt_input.value = ""
+                    menu.hide()
+                    event.stop()
+                    event.prevent_default()
+                    await self._execute_slash_command(spec.name, [])
+                return True
+            if key == "escape":
+                menu.hide()
+                event.stop()
+                event.prevent_default()
+                return True
+            return False
+
+        if self._busy or not self._history:
+            return False
+        prompt_input = self.query_one("#prompt", PromptInput)
+        if event.key == "up" and prompt_input.on_first_line:
+            if self._history_index is None:
+                self._history_draft = prompt_input.value
+                self._history_index = len(self._history) - 1
+            elif self._history_index > 0:
+                self._history_index -= 1
+            else:
+                return False
+            prompt_input.value = self._history[self._history_index]
+            prompt_input.cursor_to_end()
+            event.stop()
+            event.prevent_default()
+            return True
+        if event.key == "down" and prompt_input.on_last_line:
+            if self._history_index is None:
+                return False
+            if self._history_index < len(self._history) - 1:
+                self._history_index += 1
+                prompt_input.value = self._history[self._history_index]
+            else:
+                self._history_index = None
+                prompt_input.value = self._history_draft
+            prompt_input.cursor_to_end()
+            event.stop()
+            event.prevent_default()
+            return True
+        return False
 
     async def on_key(self, event: events.Key) -> None:
         if self._approval_future is not None and not self._approval_future.done():
@@ -355,107 +467,8 @@ class ShunyaApp(App[None]):
                 event.prevent_default()
             return
 
-        usage_panel = self.query_one("#usage-panel", UsagePanel)
-        if usage_panel.is_open and event.key in ("escape", "enter"):
-            usage_panel.hide()
-            event.stop()
-            event.prevent_default()
+        if await self._handle_prompt_key(event):
             return
-
-        picker = self.query_one("#option-picker", OptionPicker)
-        if picker.is_open:
-            key = event.key
-            if key == "up":
-                picker.move(-1)
-                event.stop()
-                event.prevent_default()
-            elif key == "down":
-                picker.move(1)
-                event.stop()
-                event.prevent_default()
-            elif key == "enter":
-                opt = picker.selected()
-                event.stop()
-                event.prevent_default()
-                if opt is not None:
-                    await self._handle_picker_select(opt.id)
-            elif key == "escape":
-                event.stop()
-                event.prevent_default()
-                await self._handle_picker_cancel()
-            return
-
-        menu = self.query_one("#slash-menu", SlashMenu)
-        if menu.is_open:
-            key = event.key
-            if key == "up":
-                menu.move(-1)
-                event.stop()
-                event.prevent_default()
-                return
-            if key == "down":
-                menu.move(1)
-                event.stop()
-                event.prevent_default()
-                return
-            if key == "tab":
-                spec = menu.selected()
-                if spec is not None:
-                    prompt_input = self.query_one("#prompt", Input)
-                    prompt_input.value = f"/{spec.name}" + (
-                        " " if spec.takes_args else ""
-                    )
-                    prompt_input.cursor_position = len(prompt_input.value)
-                    if spec.takes_args:
-                        menu.hide()
-                event.stop()
-                event.prevent_default()
-                return
-            if key == "enter":
-                spec = menu.selected()
-                if spec is not None:
-                    prompt_input = self.query_one("#prompt", Input)
-                    self._record_history(prompt_input.value.strip())
-                    prompt_input.value = ""
-                    menu.hide()
-                    event.stop()
-                    event.prevent_default()
-                    await self._execute_slash_command(spec.name, [])
-                return
-            if key == "escape":
-                menu.hide()
-                event.stop()
-                event.prevent_default()
-                return
-
-        if self._busy or not self._history:
-            return
-        prompt_input = self.query_one("#prompt", Input)
-        if self.focused is not prompt_input:
-            return
-
-        if event.key == "up":
-            if self._history_index is None:
-                self._history_draft = prompt_input.value
-                self._history_index = len(self._history) - 1
-            elif self._history_index > 0:
-                self._history_index -= 1
-            else:
-                return
-            prompt_input.value = self._history[self._history_index]
-            prompt_input.cursor_position = len(prompt_input.value)
-            event.prevent_default()
-        elif event.key == "down":
-            if self._history_index is None:
-                return
-            if self._history_index < len(self._history) - 1:
-                self._history_index += 1
-                prompt_input.value = self._history[self._history_index]
-            else:
-                self._history_index = None
-                prompt_input.value = self._history_draft
-            prompt_input.cursor_position = len(prompt_input.value)
-            event.prevent_default()
 
     def _record_history(self, prompt: str) -> None:
         if prompt and (not self._history or self._history[-1] != prompt):
@@ -463,11 +476,11 @@ class ShunyaApp(App[None]):
         self._history_index = None
         self._history_draft = ""
 
-    async def on_input_changed(self, event: Input.Changed) -> None:
-        if event.input.id != "prompt":
+    async def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        if event.text_area.id != "prompt":
             return
         menu = self.query_one("#slash-menu", SlashMenu)
-        val = event.value
+        val = event.text_area.text
         if val:
             self.query_one("#usage-panel", UsagePanel).hide()
         if (
@@ -475,13 +488,14 @@ class ShunyaApp(App[None]):
             or self._picker_mode is not None
             or not val.startswith("/")
             or " " in val
+            or "\n" in val
         ):
             menu.hide()
             return
         await menu.set_items(match_commands(val[1:]))
 
     async def on_slash_menu_picked(self, event: SlashMenu.Picked) -> None:
-        prompt_input = self.query_one("#prompt", Input)
+        prompt_input = self.query_one("#prompt", PromptInput)
         self._record_history(f"/{event.spec.name}")
         prompt_input.value = ""
         self.query_one("#slash-menu", SlashMenu).hide()
@@ -493,7 +507,7 @@ class ShunyaApp(App[None]):
 
     def on_usage_panel_closed(self, event: UsagePanel.Closed) -> None:
         self.query_one("#usage-panel", UsagePanel).hide()
-        self.query_one("#prompt", Input).focus()
+        self.query_one("#prompt", PromptInput).focus()
 
     async def _post_notice(self, text: str) -> None:
         self._show_transcript()
@@ -516,7 +530,7 @@ class ShunyaApp(App[None]):
     def _close_picker(self) -> None:
         self._picker_mode = None
         self.query_one("#option-picker", OptionPicker).hide()
-        prompt_input = self.query_one("#prompt", Input)
+        prompt_input = self.query_one("#prompt", PromptInput)
         prompt_input.focus()
 
     def _session_store(self) -> SessionStore:
@@ -766,18 +780,18 @@ class ShunyaApp(App[None]):
             return
         await self._post_notice(f"Unknown command: /{name}")
 
-    async def on_input_submitted(self, event: Input.Submitted) -> None:
+    async def on_prompt_input_submitted(self, event: PromptInput.Submitted) -> None:
         prompt = event.value.strip()
         if self._busy:
             return
         if not prompt:
-            event.input.value = ""
+            event.prompt.value = ""
             return
 
         parsed = parse_slash_command(prompt)
         if parsed is not None:
             self._record_history(prompt)
-            event.input.value = ""
+            event.prompt.value = ""
             self.query_one("#slash-menu", SlashMenu).hide()
             await self._execute_slash_command(parsed[0], parsed[1])
             return
@@ -785,8 +799,8 @@ class ShunyaApp(App[None]):
         self._record_history(prompt)
         self.query_one("#slash-menu", SlashMenu).hide()
 
-        event.input.value = ""
-        event.input.disabled = True
+        event.prompt.value = ""
+        event.prompt.disabled = True
         self.query_one("#input-panel", Horizontal).add_class("busy")
         self._show_transcript()
 
@@ -825,7 +839,7 @@ class ShunyaApp(App[None]):
     @work(exclusive=True, group="chat")
     async def _run_compact(self, instructions: str | None) -> None:
         self.query_one("#input-panel", Horizontal).add_class("busy")
-        prompt_input = self.query_one("#prompt", Input)
+        prompt_input = self.query_one("#prompt", PromptInput)
         prompt_input.disabled = True
         self._set_input_status(
             Content.assemble((f"{SPINNER_FRAMES[0]} ", "$primary"), ("compacting", "$text-muted"))
@@ -1103,7 +1117,7 @@ class ShunyaApp(App[None]):
         self.query_one("#approval-bar", ApprovalBar).hide()
         self._set_input_status(None, None)
         self.query_one("#input-panel", Horizontal).remove_class("busy")
-        prompt_input = self.query_one("#prompt", Input)
+        prompt_input = self.query_one("#prompt", PromptInput)
         prompt_input.disabled = False
         prompt_input.focus()
 
@@ -1143,7 +1157,7 @@ class ShunyaApp(App[None]):
         panel = self.query_one("#usage-panel", UsagePanel)
         if panel.is_open:
             panel.hide()
-            self.query_one("#prompt", Input).focus()
+            self.query_one("#prompt", PromptInput).focus()
         else:
             self.query_one("#slash-menu", SlashMenu).hide()
             self._close_picker()

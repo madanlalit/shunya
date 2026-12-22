@@ -260,10 +260,12 @@ ShunyaMarkdown MarkdownTableContent > .header {
 /* ── Input panel & footer ────────────────────────────────── */
 #input-panel {
     width: 100%;
-    height: 3;
+    height: auto;
+    min-height: 3;
+    max-height: 10;
     margin: 0;
     padding: 0 1;
-    align-vertical: middle;
+    align-vertical: top;
     background: $panel;
     border: solid $shunya-prompt-border;
     border-title-align: left;
@@ -297,16 +299,10 @@ Screen.theme-native-accent #input-panel:focus-within {
 
 #prompt {
     width: 1fr;
-    height: 1;
     border: none;
     padding: 0;
     background: transparent;
     color: $foreground;
-}
-
-#prompt > .input--cursor {
-    background: $foreground 80%;
-    color: $background;
 }
 
 #footer-bar {
