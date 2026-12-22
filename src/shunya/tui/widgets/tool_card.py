@@ -98,7 +98,6 @@ class ToolCallCard(Vertical):
     def __init__(self, command: str) -> None:
         super().__init__()
         self.command = command
-        self._result: ToolResult | None = None
 
     def compose(self) -> ComposeResult:
         with Horizontal(classes="tool-header"):
@@ -122,10 +121,8 @@ class ToolCallCard(Vertical):
     def toggle_expanded(self) -> None:
         self.toggle_class("expanded")
 
-    def finish(self, result: ToolResult, duration_s: float) -> None:
-        self._result = result
-        self.remove_class("ok", "error")
-        self.add_class("error" if result.is_error else "ok")
+    def finish(self, result: ToolResult) -> None:
+        self.set_class(result.is_error, "error")
 
         with suppress(NoMatches):
             if result.is_error:

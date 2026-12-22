@@ -3,14 +3,9 @@
 from __future__ import annotations
 
 import os
-from datetime import datetime
 from pathlib import Path
 
 from textual.content import Content
-
-
-def now_str() -> str:
-    return datetime.now().strftime("%H:%M")
 
 
 def short_cwd(path: Path | None = None) -> str:
@@ -23,31 +18,10 @@ def short_cwd(path: Path | None = None) -> str:
     return cwd
 
 
-def shimmer(text: str, phase: int, highlight_style: str, base_style: str) -> Content:
-    """Return text with a quiet moving highlight for the thinking state."""
-    window = 3
-    span = len(text) + window
-    pos = phase % span - window
-    parts: list[tuple[str, str]] = []
-    for i, ch in enumerate(text):
-        style = highlight_style if pos <= i < pos + window else base_style
-        parts.append((ch, style))
-    return Content.assemble(*parts)
-
-
 def fmt_elapsed(seconds: float) -> str:
     total = int(seconds)
     if total < 60:
         return f"{total}s"
-    return f"{total // 60}m {total % 60}s"
-
-
-def fmt_elapsed_precise(seconds: float) -> str:
-    if seconds < 0.1:
-        return "<0.1s"
-    if seconds < 60:
-        return f"{seconds:.1f}s"
-    total = int(seconds)
     return f"{total // 60}m {total % 60}s"
 
 

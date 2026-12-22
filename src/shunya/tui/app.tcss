@@ -69,10 +69,6 @@ Screen {
     color: $foreground;
 }
 
-.timestamp {
-    display: none;
-}
-
 .assistant-message {
     height: auto;
     margin: 0;
@@ -80,30 +76,9 @@ Screen {
     background: transparent;
 }
 
-.assistant-row {
-    height: auto;
-    width: 100%;
-}
-
-.assistant-gutter {
-    display: none;
-}
-
-.assistant-content {
-    width: 1fr;
-    height: auto;
-}
-
 .assistant-stream {
     width: 1fr;
     height: auto;
-}
-
-.thought {
-    width: 1fr;
-    height: 1;
-    padding: 0 1;
-    color: $text-muted;
 }
 
 .assistant-body {
@@ -282,29 +257,6 @@ ShunyaMarkdown MarkdownTableContent > .header {
     color: $text-secondary;
 }
 
-/* ── Overlays (matching solid panel borders) ─────────────── */
-#shell > ApprovalBar {
-    border: solid $warning;
-    background: $panel;
-    margin: 1 0 0 0;
-    padding: 1 2;
-}
-
-#shell > UsagePanel,
-#shell > OptionPicker {
-    border: solid $shunya-prompt-border;
-    background: $panel;
-    margin: 1 0 0 0;
-    padding: 1 2;
-}
-
-#shell > SlashMenu {
-    border: solid $shunya-rule;
-    background: $panel;
-    margin: 1 0 0 0;
-    padding: 0 1;
-}
-
 /* ── Input panel & footer ────────────────────────────────── */
 #input-panel {
     width: 100%;
@@ -379,9 +331,5 @@ Screen.theme-native-accent #input-panel:focus-within {
 
 /* ── Narrow terminals ────────────────────────────────────── */
 Screen.narrow #header-workspace {
-    display: none;
-}
-
-Screen.narrow .timestamp {
     display: none;
 }

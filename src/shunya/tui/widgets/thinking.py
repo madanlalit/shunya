@@ -20,14 +20,8 @@ class ThinkingBlock(Static):
     }
     """
 
-    def __init__(self, text: str = "", *, finished: bool = False) -> None:
+    def __init__(self, text: str = "") -> None:
         super().__init__(text, markup=False)
-        self._text = text
-        self._finished = finished
 
     def set_text(self, text: str) -> None:
-        self._text = text
         self.update(text)
-
-    def finish(self, duration_s: float | None = None) -> None:
-        self._finished = True

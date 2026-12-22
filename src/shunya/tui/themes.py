@@ -26,7 +26,6 @@ CODE_FG = "#e6e6eb"
 RULE = "#45454f"
 QUOTE_RULE = "#52525e"
 USER_BG = "#26262c"
-ASSISTANT_BG = "#1e1e22"
 CODE_BG = "#24242a"
 INLINE_CODE_BG = "#34343e"
 ERROR_BG = "#2d2022"
@@ -41,7 +40,6 @@ THEME_VARIABLE_DEFAULTS = {
     "shunya-rule": RULE,
     "shunya-quote-rule": QUOTE_RULE,
     "shunya-user-bg": USER_BG,
-    "shunya-assistant-bg": ASSISTANT_BG,
     "shunya-code-bg": CODE_BG,
     "shunya-inline-code-bg": INLINE_CODE_BG,
     "shunya-error-bg": ERROR_BG,

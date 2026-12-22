@@ -45,7 +45,6 @@ from shunya.core.tools import ToolResult
 from shunya.tui.format import (
     fmt_elapsed,
     fmt_tokens,
-    now_str,
     short_cwd,
 )
 from shunya.tui.markdown import ShunyaMarkdown
@@ -75,12 +74,10 @@ class _TurnWidgets:
     """Widgets belonging to a single in-flight assistant turn."""
 
     container: Vertical
-    gutter: Static
     stream: Vertical
     body: ShunyaMarkdown | None
-    thought: Static
     meta: Static
-    tool_cards: list[ToolCallCard] = field(default_factory=list)
+    has_tool_cards: bool = False
     active_cards: dict[str, deque[ToolCallCard]] = field(default_factory=dict)
 
 
@@ -90,12 +87,10 @@ class _Turn:
 
     widgets: _TurnWidgets
     start: float
-    first_token: float | None = None
     phase: str = "thinking"
     step_text: str = ""
     total_text: str = ""
     buffer: list[str] = field(default_factory=list)
-    reasoning_start: float | None = None
     reasoning_text: str = ""
     reasoning_buffer: list[str] = field(default_factory=list)
     reasoning_block: ThinkingBlock | None = None
@@ -105,7 +100,6 @@ class ShunyaApp(App[None]):
     """Full-screen minimal chat TUI backed by an AgentSession."""
 
     TITLE = "shunya"
-    SUB_TITLE = "coding agent harness"
 
     CSS_PATH = "app.tcss"
 
@@ -267,20 +261,11 @@ class ShunyaApp(App[None]):
                 if active_stream is None:
                     active_stream = Vertical(classes="assistant-stream")
                     await transcript.mount(
-                        Vertical(
-                            Horizontal(
-                                Static("", classes="assistant-gutter"),
-                                Vertical(active_stream, classes="assistant-content"),
-                                classes="assistant-row",
-                            ),
-                            classes="assistant-message",
-                        )
+                        Vertical(active_stream, classes="assistant-message")
                     )
                 reasoning = self._resume_reasoning.get(msg_idx)
                 if reasoning:
-                    await active_stream.mount(
-                        ThinkingBlock(reasoning, finished=True)
-                    )
+                    await active_stream.mount(ThinkingBlock(reasoning))
                 content = msg.get("content")
                 if isinstance(content, str) and content:
                     await active_stream.mount(
@@ -305,14 +290,7 @@ class ShunyaApp(App[None]):
                 if active_stream is None:
                     active_stream = Vertical(classes="assistant-stream")
                     await transcript.mount(
-                        Vertical(
-                            Horizontal(
-                                Static("", classes="assistant-gutter"),
-                                Vertical(active_stream, classes="assistant-content"),
-                                classes="assistant-row",
-                            ),
-                            classes="assistant-message",
-                        )
+                        Vertical(active_stream, classes="assistant-message")
                     )
                 cid = str(msg.get("tool_call_id") or "")
                 output = msg.get("content")
@@ -327,10 +305,9 @@ class ShunyaApp(App[None]):
                     is_error=meta.is_error if meta is not None else False,
                     exit_code=meta.exit_code if meta is not None else None,
                 )
-                duration_s = meta.duration_s if meta is not None else 0.0
                 card = ToolCallCard(cmd)
                 await active_stream.mount(card)
-                card.finish(result, duration_s)
+                card.finish(result)
 
         self._resume_tool_meta = {}
         self._resume_reasoning = {}
@@ -804,28 +781,17 @@ class ShunyaApp(App[None]):
             )
         )
 
-        gutter = Static("", classes="assistant-gutter")
-        thought = Static("", classes="thought hidden")
         body = ShunyaMarkdown("", classes="assistant-body hidden")
         stream = Vertical(body, classes="assistant-stream")
         meta = Static("", classes="assistant-meta hidden")
-        container = Vertical(
-            Horizontal(
-                gutter,
-                Vertical(thought, stream, meta, classes="assistant-content"),
-                classes="assistant-row",
-            ),
-            classes="assistant-message",
-        )
+        container = Vertical(stream, meta, classes="assistant-message")
         await transcript.mount(container)
 
         self._turn = _Turn(
             widgets=_TurnWidgets(
                 container=container,
-                gutter=gutter,
                 stream=stream,
                 body=body,
-                thought=thought,
                 meta=meta,
             ),
             start=time.monotonic(),
@@ -889,31 +855,14 @@ class ShunyaApp(App[None]):
         turn = self._turn
         if turn is None:
             return
-        if turn.reasoning_start is None:
-            turn.reasoning_start = time.monotonic()
-            turn.widgets.thought.add_class("hidden")
         turn.phase = "thinking"
         turn.reasoning_buffer.append(chunk)
-
-    def _finish_reasoning_block(self, turn: _Turn) -> None:
-        if turn.reasoning_block is None:
-            return
-        elapsed = (
-            time.monotonic() - turn.reasoning_start
-            if turn.reasoning_start is not None
-            else None
-        )
-        turn.reasoning_block.finish(elapsed)
 
     def _on_delta(self, chunk: str) -> None:
         # Runs on the event loop; the interval timer flushes the buffer.
         turn = self._turn
         if turn is None:
             return
-        if turn.first_token is None:
-            turn.first_token = time.monotonic()
-            turn.widgets.thought.add_class("hidden")
-            turn.widgets.gutter.update("")
         turn.phase = "writing"
         turn.buffer.append(chunk)
 
@@ -954,17 +903,13 @@ class ShunyaApp(App[None]):
         if turn is None:
             return
         await self._flush_stream()
-        self._finish_reasoning_block(turn)
         turn.reasoning_block = None
         turn.reasoning_text = ""
-        turn.reasoning_start = None
-        turn.widgets.thought.add_class("hidden")
-        turn.widgets.gutter.update("")
         turn.widgets.body = None
         turn.step_text = ""
         turn.phase = "running"
         card = ToolCallCard(event.command)
-        turn.widgets.tool_cards.append(card)
+        turn.widgets.has_tool_cards = True
         turn.widgets.active_cards.setdefault(event.call_id, deque()).append(card)
         await turn.widgets.stream.mount(card)
         self._scroll_to_bottom()
@@ -974,8 +919,6 @@ class ShunyaApp(App[None]):
         if turn is None:
             return
         await self._flush_stream()
-        turn.widgets.thought.add_class("hidden")
-        turn.widgets.gutter.update("")
         pending = turn.widgets.active_cards.get(event.call_id)
         if pending:
             card = pending.popleft()
@@ -985,9 +928,9 @@ class ShunyaApp(App[None]):
             turn.widgets.body = None
             turn.step_text = ""
             card = ToolCallCard(event.command)
-            turn.widgets.tool_cards.append(card)
+            turn.widgets.has_tool_cards = True
             await turn.widgets.stream.mount(card)
-        card.finish(event.result, event.duration_s)
+        card.finish(event.result)
         turn.phase = "thinking"
         self._update_context_usage()
         self._scroll_to_bottom()
@@ -1046,9 +989,8 @@ class ShunyaApp(App[None]):
                 turn.reasoning_text += rchunk
                 block = turn.reasoning_block
                 if block is None:
-                    block = ThinkingBlock(turn.reasoning_text, finished=False)
+                    block = ThinkingBlock(turn.reasoning_text)
                     turn.reasoning_block = block
-                    turn.widgets.thought.add_class("hidden")
                     if turn.widgets.body is not None and not turn.step_text:
                         await turn.widgets.stream.mount(block, before=turn.widgets.body)
                     else:
@@ -1056,7 +998,6 @@ class ShunyaApp(App[None]):
                 else:
                     block.set_text(turn.reasoning_text)
             if turn.buffer:
-                self._finish_reasoning_block(turn)
                 chunk = "".join(turn.buffer)
                 turn.buffer.clear()
                 turn.step_text += chunk
@@ -1078,9 +1019,6 @@ class ShunyaApp(App[None]):
             if turn is None:
                 return
             await self._flush_stream()
-            self._finish_reasoning_block(turn)
-            turn.widgets.thought.add_class("hidden")
-            turn.widgets.gutter.update("")
             self._scroll_to_bottom()
         finally:
             self._reset_turn_state()
@@ -1093,16 +1031,13 @@ class ShunyaApp(App[None]):
             if turn is None:
                 return
             await self._flush_stream()
-            self._finish_reasoning_block(turn)
             if (
                 not turn.total_text
-                and not turn.widgets.tool_cards
+                and not turn.widgets.has_tool_cards
                 and not turn.reasoning_text
             ):
                 await turn.widgets.container.remove()
             else:
-                turn.widgets.thought.add_class("hidden")
-                turn.widgets.gutter.update("")
                 turn.widgets.meta.update(Content.assemble(("cancelled", "$text-muted")))
                 turn.widgets.meta.remove_class("hidden")
             self._scroll_to_bottom()
@@ -1117,11 +1052,9 @@ class ShunyaApp(App[None]):
             if turn is None:
                 return
             await self._flush_stream()
-            if not turn.widgets.tool_cards:
+            if not turn.widgets.has_tool_cards:
                 await turn.widgets.container.remove()
             else:
-                turn.widgets.thought.add_class("hidden")
-                turn.widgets.gutter.update("")
                 turn.widgets.meta.update(Content.assemble(("failed", "$error")))
                 turn.widgets.meta.remove_class("hidden")
             await self.query_one("#transcript", VerticalScroll).mount(
