@@ -44,10 +44,8 @@ from shunya.core.sessions import SessionError, SessionStore, ToolReplayMeta
 from shunya.core.tools import ToolResult
 from shunya.tui.format import (
     fmt_elapsed,
-    fmt_elapsed_precise,
     fmt_tokens,
     now_str,
-    shimmer,
     short_cwd,
 )
 from shunya.tui.markdown import ShunyaMarkdown
@@ -197,9 +195,6 @@ class ShunyaApp(App[None]):
                     yield Static(id="header-workspace")
                     yield ContextRing(id="header-context")
                 yield VerticalScroll(id="transcript")
-                with Horizontal(id="turn-status"):
-                    yield Static(id="turn-left")
-                    yield Static(id="turn-right")
             yield ApprovalBar(id="approval-bar", classes="hidden")
             yield UsagePanel(id="usage-panel", classes="hidden")
             yield OptionPicker(id="option-picker", classes="hidden")
@@ -810,10 +805,7 @@ class ShunyaApp(App[None]):
         )
 
         gutter = Static("", classes="assistant-gutter")
-        thought = Static(
-            shimmer("thinking…", 0, "$primary", "$text-muted"),
-            classes="thought",
-        )
+        thought = Static("", classes="thought hidden")
         body = ShunyaMarkdown("", classes="assistant-body hidden")
         stream = Vertical(body, classes="assistant-stream")
         meta = Static("", classes="assistant-meta hidden")
@@ -838,7 +830,10 @@ class ShunyaApp(App[None]):
             ),
             start=time.monotonic(),
         )
-        self._show_turn_status(True)
+        self._set_input_status(
+            Content.assemble((f"{SPINNER_FRAMES[0]} ", "$primary"), ("thinking", "$text-muted")),
+            Content.assemble(("esc stop", "$text-muted")),
+        )
         self._scroll_to_bottom(force=True)
         self._update_context_usage()
 
@@ -849,11 +844,9 @@ class ShunyaApp(App[None]):
         self.query_one("#input-panel", Horizontal).add_class("busy")
         prompt_input = self.query_one("#prompt", Input)
         prompt_input.disabled = True
-        self._show_turn_status(True)
-        self.query_one("#turn-left", Static).update(
-            Content.assemble(("compacting context…", "$text-muted"))
+        self._set_input_status(
+            Content.assemble(("◌ ", "$primary"), ("compacting", "$text-muted"))
         )
-        self.query_one("#turn-right", Static).update("")
         try:
             result = await self.session.compact(instructions)
         except Exception as exc:  # noqa: BLE001 - surface error cleanly in TUI
@@ -868,7 +861,7 @@ class ShunyaApp(App[None]):
                 )
         finally:
             self._worker = None
-            self._show_turn_status(False)
+            self._set_input_status(None, None)
             self.query_one("#input-panel", Horizontal).remove_class("busy")
             prompt_input.disabled = False
             prompt_input.focus()
@@ -969,7 +962,7 @@ class ShunyaApp(App[None]):
         turn.widgets.gutter.update("")
         turn.widgets.body = None
         turn.step_text = ""
-        turn.phase = "running bash"
+        turn.phase = "running"
         card = ToolCallCard(event.command)
         turn.widgets.tool_cards.append(card)
         turn.widgets.active_cards.setdefault(event.call_id, deque()).append(card)
@@ -1017,7 +1010,7 @@ class ShunyaApp(App[None]):
         turn = self._turn
         if turn is not None:
             await self._flush_stream()
-            turn.phase = "waiting for approval"
+            turn.phase = "approve?"
         bar = self.query_one("#approval-bar", ApprovalBar)
         bar.show_request(req)
         self._scroll_to_bottom(force=True)
@@ -1031,7 +1024,7 @@ class ShunyaApp(App[None]):
             if self._approval_future is future:
                 self._approval_future = None
             bar.hide()
-            if turn is not None and turn.phase == "waiting for approval":
+            if turn is not None and turn.phase == "approve?":
                 turn.phase = "thinking"
 
     def _resolve_approval(self, decision: ApprovalDecision) -> None:
@@ -1086,15 +1079,8 @@ class ShunyaApp(App[None]):
                 return
             await self._flush_stream()
             self._finish_reasoning_block(turn)
-            elapsed = time.monotonic() - turn.start
             turn.widgets.thought.add_class("hidden")
             turn.widgets.gutter.update("")
-            parts = [fmt_elapsed_precise(elapsed)]
-            out_tok = self.session.last_turn_usage.completion_tokens
-            if out_tok > 0:
-                parts.append(f"{fmt_tokens(out_tok)} tok")
-            turn.widgets.meta.update(Content.assemble(("  ·  ".join(parts), "$text-muted")))
-            turn.widgets.meta.remove_class("hidden")
             self._scroll_to_bottom()
         finally:
             self._reset_turn_state()
@@ -1159,16 +1145,20 @@ class ShunyaApp(App[None]):
             self._approval_future.cancel()
         self._approval_future = None
         self.query_one("#approval-bar", ApprovalBar).hide()
-        self._show_turn_status(False)
+        self._set_input_status(None, None)
         self.query_one("#input-panel", Horizontal).remove_class("busy")
         prompt_input = self.query_one("#prompt", Input)
         prompt_input.disabled = False
         prompt_input.focus()
 
-    def _show_turn_status(self, visible: bool) -> None:
-        self.query_one("#turn-status", Horizontal).styles.display = (
-            "block" if visible else "none"
-        )
+    def _set_input_status(
+        self,
+        title: Content | str | None,
+        subtitle: Content | str | None = None,
+    ) -> None:
+        input_panel = self.query_one("#input-panel", Horizontal)
+        input_panel.border_title = title
+        input_panel.border_subtitle = subtitle
 
     def _tick(self) -> None:
         turn = self._turn
@@ -1179,25 +1169,16 @@ class ShunyaApp(App[None]):
         elapsed = time.monotonic() - turn.start
         turn_est_tokens = len(turn.total_text) // 4
         step_est_tokens = (len(turn.step_text) + len(turn.reasoning_text)) // 4
-        if (
-            turn.first_token is None
-            and not turn.widgets.tool_cards
-            and turn.reasoning_block is None
-        ):
-            turn.widgets.thought.update(
-                shimmer("thinking…", self._spinner_index, "$primary", "$text-muted")
-            )
         phase = turn.phase
-
-        self.query_one("#turn-left", Static).update(
-            Content.assemble((f"{frame} ", "$primary"), (phase, "$text-muted"))
-        )
 
         right_parts: list[tuple[str, str]] = [(fmt_elapsed(elapsed), "$text-muted")]
         if turn_est_tokens > 0:
-            right_parts.append((f"  {fmt_tokens(turn_est_tokens)} tok", "$text-muted"))
-        right_parts.append(("   esc stop", "$text-muted"))
-        self.query_one("#turn-right", Static).update(Content.assemble(*right_parts))
+            right_parts.extend([(" · ", "$text-muted"), (f"{fmt_tokens(turn_est_tokens)} tok", "$text-muted")])
+        right_parts.extend([(" · ", "$text-muted"), ("esc stop", "$text-muted")])
+        self._set_input_status(
+            Content.assemble((f"{frame} ", "$primary"), (phase, "$text-muted")),
+            Content.assemble(*right_parts),
+        )
 
         self._update_context_usage(extra=step_est_tokens)
 

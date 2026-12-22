@@ -282,26 +282,6 @@ ShunyaMarkdown MarkdownTableContent > .header {
     color: $text-secondary;
 }
 
-/* ── Turn status ─────────────────────────────────────────── */
-#turn-status {
-    height: 1;
-    padding: 0 1;
-    margin: 0;
-    align-vertical: middle;
-    display: none;
-    border-top: none;
-}
-
-#turn-left {
-    width: 1fr;
-    height: 1;
-}
-
-#turn-right {
-    width: auto;
-    height: 1;
-}
-
 /* ── Overlays (matching solid panel borders) ─────────────── */
 #shell > ApprovalBar {
     border: solid $warning;
@@ -334,6 +314,10 @@ ShunyaMarkdown MarkdownTableContent > .header {
     align-vertical: middle;
     background: $panel;
     border: solid $shunya-prompt-border;
+    border-title-align: left;
+    border-title-color: $text-muted;
+    border-subtitle-align: right;
+    border-subtitle-color: $text-muted;
     transition: border 0.15s in_out_cubic;
 }
 
