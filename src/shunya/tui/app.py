@@ -331,6 +331,13 @@ class ShunyaApp(App[None]):
         if self.is_mounted:
             self._render_chrome()
 
+    def on_click(self, event: events.Click) -> None:
+        if self.screen.get_selected_text():
+            return
+        prompt = self.query_one("#prompt", Input)
+        if not prompt.disabled and self.focused is not prompt:
+            prompt.focus()
+
     async def on_key(self, event: events.Key) -> None:
         if self._approval_future is not None and not self._approval_future.done():
             key = event.key
