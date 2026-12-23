@@ -33,6 +33,7 @@ from shunya.core.commands import (
     parse_permission_mode,
     parse_slash_command,
 )
+from shunya.core.models import load_model_catalog, save_model_cache
 from shunya.core.permissions import ApprovalDecision, ApprovalRequest, PermissionGate
 from shunya.core.sessions import (
     LoadedSession,
@@ -265,10 +266,40 @@ async def run_repl(
                         )
             elif cmd_name == "model":
                 if not cmd_args:
-                    err_console.print(f"[dim]model: {escape(session.model)}[/]")
+                    err_console.print(
+                        f"[dim]model: {escape(session.model)} ({context_window:,} ctx)[/]"
+                    )
+                elif cmd_args[0].lower() == "refresh":
+                    try:
+                        fetched = await session.client.list_models()
+                    except APIError as exc:
+                        err_console.print(f"[red]Error: {escape(str(exc))}[/]")
+                    else:
+                        if fetched:
+                            try:
+                                save_model_cache(fetched)
+                            except OSError as exc:
+                                err_console.print(
+                                    f"[yellow]Warning: failed to save model cache: {escape(str(exc))}[/]"
+                                )
+                        merged, _ = load_model_catalog()
+                        by_id = {m.id: m for m in merged}
+                        info = by_id.get(session.model)
+                        if info is not None and info.context_length:
+                            context_window = info.context_length
+                            session.context_window = info.context_length
+                        err_console.print(f"[dim]refreshed {len(merged)} models[/]")
                 else:
-                    session.model = " ".join(cmd_args).strip()
-                    err_console.print(f"[dim]model: {escape(session.model)}[/]")
+                    new_model = " ".join(cmd_args).strip()
+                    session.model = new_model
+                    catalog, _ = load_model_catalog()
+                    info = next((m for m in catalog if m.id == new_model), None)
+                    if info is not None and info.context_length:
+                        context_window = info.context_length
+                        session.context_window = info.context_length
+                    err_console.print(
+                        f"[dim]model: {escape(session.model)} ({context_window:,} ctx)[/]"
+                    )
             elif cmd_name == "resume":
                 store = (
                     SessionStore(session.store.directory)

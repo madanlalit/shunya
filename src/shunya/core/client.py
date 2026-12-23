@@ -15,6 +15,7 @@ from typing import Any, Self
 import httpx2
 
 from shunya.config import LLMConfig
+from shunya.core.models import ModelInfo, normalize_api_models
 
 RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 DEFAULT_MAX_RETRIES = 3
@@ -88,6 +89,25 @@ class LLMClient:
 
     async def __aexit__(self, *_: object) -> None:
         await self.aclose()
+
+    async def list_models(self, *, timeout: float = 8.0) -> list[ModelInfo]:
+        """Fetch and normalize available chat-completion models from /models."""
+        try:
+            resp = await self._http.get("/models", timeout=timeout)
+            resp.raise_for_status()
+        except httpx2.HTTPStatusError as exc:
+            detail = exc.response.text.strip()[:300]
+            raise APIError(
+                f"Sarvam API HTTP {exc.response.status_code}: {detail}"
+            ) from exc
+        except httpx2.RequestError as exc:
+            raise APIError(f"Network error fetching models: {exc}") from exc
+
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise APIError(f"Sarvam API returned invalid models JSON: {exc}") from exc
+        return normalize_api_models(data)
 
     async def chat(
         self,

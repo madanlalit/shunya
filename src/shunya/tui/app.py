@@ -38,11 +38,18 @@ from shunya.core.agent import (
     ToolCallFinished,
     ToolCallStarted,
 )
+from shunya.core.client import APIError
 from shunya.core.compaction import extract_compaction_summary
 from shunya.core.commands import (
     match_commands,
     parse_permission_mode,
     parse_slash_command,
+)
+from shunya.core.models import (
+    ModelInfo,
+    is_cache_stale,
+    load_model_catalog,
+    save_model_cache,
 )
 from shunya.core.permissions import ApprovalDecision, ApprovalRequest
 from shunya.core.sessions import SessionError, SessionStore, ToolReplayMeta
@@ -144,8 +151,11 @@ class ShunyaApp(App[None]):
         self._requested_theme = theme
         self._requested_logo = logo if logo in _LOGO_MODE_IDS else DEFAULT_LOGO
         self._shunya_themes: list[str] = [DEFAULT_THEME.name]
+        catalog, fetched_at = load_model_catalog()
+        self._models: dict[str, ModelInfo] = {m.id: m for m in catalog}
+        self._models_fetched_at = fetched_at
         self._known_models: list[str] = list(
-            dict.fromkeys([session.model, DEFAULT_MODEL])
+            dict.fromkeys([session.model, *self._models.keys(), DEFAULT_MODEL])
         )
         self._context_window = context_window
         self._resume_tool_meta = resume_tool_meta or {}
@@ -239,6 +249,8 @@ class ShunyaApp(App[None]):
         self.query_one("#prompt", PromptInput).focus()
         self.set_interval(FLUSH_INTERVAL, self._flush_stream)
         self.set_interval(0.1, self._tick)
+        if not self.is_headless and is_cache_stale(self._models_fetched_at):
+            self._refresh_models_worker(silent=True)
 
     def _show_transcript(self) -> None:
         self.query_one("#empty-state", ShunyaLogo).hide()
@@ -633,14 +645,74 @@ class ShunyaApp(App[None]):
             hint="↑/↓ move · enter select · esc back",
         )
 
+    def _sync_known_models(self) -> None:
+        self._known_models = list(
+            dict.fromkeys([self.session.model, *self._models.keys(), DEFAULT_MODEL])
+        )
+
+    def _set_active_model(self, model_id: str) -> None:
+        self.session.model = model_id
+        info = self._models.get(model_id)
+        if info is not None and info.context_length:
+            self._context_window = info.context_length
+            self.session.context_window = info.context_length
+        self._sync_known_models()
+        self._render_chrome()
+
+    @work(exclusive=True, group="models")
+    async def _refresh_models_worker(self, *, silent: bool = True) -> None:
+        await self._refresh_models(silent=silent)
+
+    async def _refresh_models(self, *, silent: bool = False) -> None:
+        try:
+            fetched = await self.session.client.list_models()
+        except APIError as exc:
+            if not silent:
+                await self._post_notice(f"Failed to refresh models: {exc}")
+            return
+        if not fetched:
+            if not silent:
+                await self._post_notice("Model list endpoint returned no chat models.")
+            return
+        try:
+            save_model_cache(fetched)
+        except OSError as exc:
+            if not silent:
+                await self._post_notice(f"Could not save model cache: {exc}")
+        # Reload through load_model_catalog so ~/.shunya/models.json overrides apply.
+        merged, fetched_at = load_model_catalog()
+        self._models = {m.id: m for m in merged}
+        self._models_fetched_at = fetched_at
+        self._sync_known_models()
+        active_info = self._models.get(self.session.model)
+        if active_info is not None and active_info.context_length:
+            self._context_window = active_info.context_length
+            self.session.context_window = active_info.context_length
+        self._render_chrome()
+        if not silent:
+            await self._post_notice(f"refreshed {len(self._models)} models")
+
+    def _format_model_meta(self, model_id: str) -> str:
+        info = self._models.get(model_id)
+        if info is None:
+            return ""
+        parts: list[str] = []
+        if info.context_length:
+            parts.append(f"{fmt_tokens(info.context_length)} ctx")
+        if info.access != "standard":
+            parts.append(info.access)
+        if info.status and info.status != "ga":
+            parts.append(info.status)
+        return " · ".join(parts)
+
     async def _open_model_picker(self) -> None:
-        if self.session.model not in self._known_models:
-            self._known_models.append(self.session.model)
+        self._sync_known_models()
         self._picker_mode = "model"
         options = [
             PickerOption(
                 id=name,
                 label=name,
+                meta=self._format_model_meta(name),
                 active=(name == self.session.model),
             )
             for name in self._known_models
@@ -716,8 +788,7 @@ class ShunyaApp(App[None]):
             return
 
         if mode == "model":
-            self.session.model = option_id
-            self._render_chrome()
+            self._set_active_model(option_id)
             self._close_picker()
             return
 
@@ -733,11 +804,16 @@ class ShunyaApp(App[None]):
             await self._post_notice(str(exc))
             return
 
+        resumed_model = loaded.model or self.session.model
+        info = self._models.get(resumed_model)
+        if info is not None and info.context_length:
+            self._context_window = info.context_length
+
         active_store = self.session.store
         self.session = AgentSession.from_loaded(
             loaded,
             client=self.session.client,
-            model=loaded.model or self.session.model,
+            model=resumed_model,
             cwd=self.session.cwd,
             tools_enabled=self.session.tools_enabled,
             permissions=self.session.permissions,
@@ -773,15 +849,17 @@ class ShunyaApp(App[None]):
         if name == "model":
             if not args:
                 await self._open_model_picker()
+                if not self.is_headless and is_cache_stale(self._models_fetched_at):
+                    self._refresh_models_worker(silent=True)
                 return
             new_model = " ".join(args).strip()
             if not new_model:
-                await self._post_notice("Usage: /model <name>")
+                await self._post_notice("Usage: /model <name|refresh>")
                 return
-            self.session.model = new_model
-            if new_model not in self._known_models:
-                self._known_models.append(new_model)
-            self._render_chrome()
+            if new_model.lower() == "refresh":
+                await self._refresh_models(silent=False)
+                return
+            self._set_active_model(new_model)
             return
         if name == "resume":
             if not args:

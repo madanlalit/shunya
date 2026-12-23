@@ -16,6 +16,8 @@ SHUNYA_HOME = Path.home() / ".shunya"
 CONFIG_PATH = SHUNYA_HOME / "config.toml"
 THEMES_DIR = SHUNYA_HOME / "themes"
 SESSIONS_DIR = SHUNYA_HOME / "sessions"
+MODELS_CACHE_PATH = SHUNYA_HOME / "cache" / "models.json"
+USER_MODELS_PATH = SHUNYA_HOME / "models.json"
 
 DEFAULT_BASE_URL = "https://api.sarvam.ai/v2"
 DEFAULT_MODEL = "sarvam-105b"
@@ -200,9 +202,14 @@ class LLMConfig:
                 f"Invalid 'logo' in {config_path}: {resolved_logo!r}. "
                 f"Expected one of: {valid}."
             )
-        resolved_window = _require_positive_int(
-            data, "context_window", DEFAULT_CONTEXT_WINDOW, config_path
-        )
+        if "context_window" in data:
+            resolved_window = _require_positive_int(
+                data, "context_window", DEFAULT_CONTEXT_WINDOW, config_path
+            )
+        else:
+            from shunya.core.models import lookup_context_window
+
+            resolved_window = lookup_context_window(resolved_model) or DEFAULT_CONTEXT_WINDOW
 
         return cls(
             api_key=api_key,

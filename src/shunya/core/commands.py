@@ -37,8 +37,8 @@ COMMANDS: tuple[CommandSpec, ...] = (
     ),
     CommandSpec(
         name="model",
-        description="Show or switch the active model",
-        usage="[name]",
+        description="Show, switch, or refresh the active model",
+        usage="[name|refresh]",
         takes_args=True,
     ),
     CommandSpec(
