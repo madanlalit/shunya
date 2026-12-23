@@ -46,6 +46,15 @@ class ModelInfo:
         return data
 
 
+@dataclass(frozen=True)
+class ModelCatalog:
+    """Merged model list together with cache freshness metadata."""
+
+    models: list[ModelInfo]
+    fetched_at: float | None = None
+    etag: str | None = None
+
+
 def _parse_int(value: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         return None
@@ -100,7 +109,11 @@ def _extract_pricing(raw: Any) -> dict[str, Any] | None:
     return subset or None
 
 
-def _parse_model_entry(raw: Any) -> ModelInfo | None:
+def _parse_model_entry(
+    raw: Any,
+    *,
+    include_provisioned: bool = False,
+) -> ModelInfo | None:
     if not isinstance(raw, dict):
         return None
     model_id = raw.get("id")
@@ -119,16 +132,24 @@ def _parse_model_entry(raw: Any) -> ModelInfo | None:
         ):
             return None
 
+    access_raw = raw.get("access")
+    access = access_raw.strip() if isinstance(access_raw, str) and access_raw.strip() else "standard"
+    if not include_provisioned and access != "standard":
+        return None
+
     display_name = raw.get("display_name")
-    access = raw.get("access")
     status = raw.get("status")
     supports_tools = raw.get("supports_tools")
     return ModelInfo(
         id=model_id,
-        display_name=display_name.strip() if isinstance(display_name, str) and display_name.strip() else model_id,
+        display_name=(
+            display_name.strip()
+            if isinstance(display_name, str) and display_name.strip()
+            else model_id
+        ),
         context_length=_parse_int(raw.get("context_length")),
         supports_tools=bool(supports_tools) if isinstance(supports_tools, bool) else True,
-        access=access.strip() if isinstance(access, str) and access.strip() else "standard",
+        access=access,
         status=status.strip() if isinstance(status, str) and status.strip() else "ga",
         reasoning=_extract_reasoning(raw.get("reasoning")),
         pricing=_extract_pricing(raw.get("pricing")),
@@ -141,12 +162,26 @@ def _merge_model(base: ModelInfo, override: dict[str, Any]) -> ModelInfo:
     tools = override.get("supports_tools")
     access = override.get("access")
     status = override.get("status")
-    reasoning = _extract_reasoning(override.get("reasoning")) if "reasoning" in override else base.reasoning
-    pricing = _extract_pricing(override.get("pricing")) if "pricing" in override else base.pricing
+    reasoning = (
+        _extract_reasoning(override.get("reasoning"))
+        if "reasoning" in override
+        else base.reasoning
+    )
+    pricing = (
+        _extract_pricing(override.get("pricing"))
+        if "pricing" in override
+        else base.pricing
+    )
     return ModelInfo(
         id=base.id,
-        display_name=display_name.strip() if isinstance(display_name, str) and display_name.strip() else base.display_name,
-        context_length=_parse_int(ctx) if "context_length" in override else base.context_length,
+        display_name=(
+            display_name.strip()
+            if isinstance(display_name, str) and display_name.strip()
+            else base.display_name
+        ),
+        context_length=(
+            _parse_int(ctx) if "context_length" in override else base.context_length
+        ),
         supports_tools=tools if isinstance(tools, bool) else base.supports_tools,
         access=access.strip() if isinstance(access, str) and access.strip() else base.access,
         status=status.strip() if isinstance(status, str) and status.strip() else base.status,
@@ -155,8 +190,12 @@ def _merge_model(base: ModelInfo, override: dict[str, Any]) -> ModelInfo:
     )
 
 
-def normalize_api_models(payload: Any) -> list[ModelInfo]:
-    """Normalize an OpenAI/Sarvam /models JSON payload into filtered chat models."""
+def normalize_api_models(
+    payload: Any,
+    *,
+    include_provisioned: bool = False,
+) -> list[ModelInfo]:
+    """Normalize an OpenAI/Sarvam /models JSON payload into serverless chat models."""
     if isinstance(payload, dict):
         items = payload.get("data")
         if not isinstance(items, list):
@@ -170,13 +209,15 @@ def normalize_api_models(payload: Any) -> list[ModelInfo]:
 
     seen: dict[str, ModelInfo] = {}
     for raw in items:
-        info = _parse_model_entry(raw)
+        info = _parse_model_entry(raw, include_provisioned=include_provisioned)
         if info is not None:
             seen[info.id] = info
     return _sort_models(list(seen.values()))
 
 
-def _read_models_file(path: Path) -> tuple[list[dict[str, Any]], float | None] | None:
+def _read_models_file(
+    path: Path,
+) -> tuple[list[dict[str, Any]], float | None, str | None] | None:
     if not path.is_file():
         return None
     try:
@@ -185,8 +226,12 @@ def _read_models_file(path: Path) -> tuple[list[dict[str, Any]], float | None] |
         return None
 
     fetched_at: float | None = None
+    etag: str | None = None
     if isinstance(data, dict):
         fetched_at = _parse_timestamp(data.get("fetched_at"))
+        raw_etag = data.get("etag")
+        if isinstance(raw_etag, str) and raw_etag.strip():
+            etag = raw_etag.strip()
         items = data.get("models")
         if not isinstance(items, list):
             items = data.get("data")
@@ -197,7 +242,7 @@ def _read_models_file(path: Path) -> tuple[list[dict[str, Any]], float | None] |
 
     if not isinstance(items, list):
         return None
-    return [item for item in items if isinstance(item, dict)], fetched_at
+    return [item for item in items if isinstance(item, dict)], fetched_at, etag
 
 
 def load_model_catalog(
@@ -205,10 +250,11 @@ def load_model_catalog(
     bundled_path: Path = BUNDLED_MODELS_PATH,
     cache_path: Path = MODELS_CACHE_PATH,
     user_path: Path = USER_MODELS_PATH,
-) -> tuple[list[ModelInfo], float | None]:
+) -> ModelCatalog:
     """Load chat models from bundled snapshot, overridden by cache and user models.json."""
     by_id: dict[str, ModelInfo] = {}
     fetched_at: float | None = None
+    etag: str | None = None
 
     bundled = _read_models_file(bundled_path)
     if bundled is not None:
@@ -219,11 +265,15 @@ def load_model_catalog(
 
     cached = _read_models_file(cache_path)
     if cached is not None:
-        cache_models = [info for raw in cached[0] if (info := _parse_model_entry(raw)) is not None]
+        cache_models = [
+            info for raw in cached[0] if (info := _parse_model_entry(raw)) is not None
+        ]
         if cache_models:
             by_id = {m.id: m for m in cache_models}
             fetched_at = cached[1]
+            etag = cached[2]
 
+    # User overrides in ~/.shunya/models.json may opt into provisioned or custom models.
     user_data = _read_models_file(user_path)
     if user_data is not None:
         for raw in user_data[0]:
@@ -234,11 +284,15 @@ def load_model_catalog(
             if model_id in by_id:
                 by_id[model_id] = _merge_model(by_id[model_id], raw)
             else:
-                info = _parse_model_entry(raw)
+                info = _parse_model_entry(raw, include_provisioned=True)
                 if info is not None:
                     by_id[info.id] = info
 
-    return _sort_models(list(by_id.values())), fetched_at
+    return ModelCatalog(
+        models=_sort_models(list(by_id.values())),
+        fetched_at=fetched_at,
+        etag=etag,
+    )
 
 
 def is_cache_stale(
@@ -257,14 +311,18 @@ def is_cache_stale(
 def save_model_cache(
     models: list[ModelInfo],
     *,
+    etag: str | None = None,
     cache_path: Path = MODELS_CACHE_PATH,
 ) -> float:
-    """Atomically write normalized models to the local cache file."""
+    """Atomically write normalized models (and optional ETag) to the cache file."""
     now_dt = datetime.now(timezone.utc)
-    payload = {
+    payload: dict[str, Any] = {
         "fetched_at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "models": [m.to_dict() for m in models],
     }
+    if etag:
+        payload["etag"] = etag
+    payload["models"] = [m.to_dict() for m in models]
+
     encoded = json.dumps(payload, indent=2) + "\n"
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=cache_path.parent, prefix=".models.", suffix=".tmp")
@@ -285,8 +343,7 @@ def lookup_context_window(
 ) -> int | None:
     """Look up a model's context window from the provided catalog or local files."""
     if models is None:
-        loaded, _ = load_model_catalog()
-        table = {m.id: m for m in loaded}
+        table = {m.id: m for m in load_model_catalog().models}
     elif isinstance(models, dict):
         table = models
     else:

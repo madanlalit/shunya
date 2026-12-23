@@ -1,5 +1,5 @@
 {
-  "fetched_at": "2026-12-23T21:27:57Z",
+  "fetched_at": "2026-12-23T21:32:53Z",
   "models": [
     {
       "id": "sarvam-105b",
@@ -196,55 +196,6 @@
         "input": 18.0,
         "cached_input": 5.0,
         "output": 230.0
-      }
-    },
-    {
-      "id": "deepseekv4-pro",
-      "display_name": "DeepSeek V4 Pro",
-      "context_length": 1000000,
-      "supports_tools": true,
-      "access": "provisioned",
-      "status": "beta",
-      "reasoning": {
-        "default_on": true,
-        "can_disable": true,
-        "efforts": [
-          "none",
-          "low",
-          "high",
-          "max"
-        ],
-        "default_effort": "high"
-      },
-      "pricing": {
-        "currency": "INR",
-        "input": 115.0,
-        "cached_input": 4.0,
-        "output": 350.0
-      }
-    },
-    {
-      "id": "kimi-k3.1-pro",
-      "display_name": "Kimi K3.1 Pro",
-      "context_length": 1048576,
-      "supports_tools": true,
-      "access": "provisioned",
-      "status": "beta",
-      "reasoning": {
-        "default_on": true,
-        "can_disable": false,
-        "efforts": [
-          "low",
-          "medium",
-          "high",
-          "max"
-        ]
-      },
-      "pricing": {
-        "currency": "INR",
-        "input": 200.0,
-        "cached_input": 20.0,
-        "output": 950.0
       }
     }
   ]

@@ -270,29 +270,43 @@ async def run_repl(
                         f"[dim]model: {escape(session.model)} ({context_window:,} ctx)[/]"
                     )
                 elif cmd_args[0].lower() == "refresh":
+                    current = load_model_catalog()
                     try:
-                        fetched = await session.client.list_models()
+                        fetched, new_etag = await session.client.list_models(
+                            etag=current.etag
+                        )
                     except APIError as exc:
                         err_console.print(f"[red]Error: {escape(str(exc))}[/]")
                     else:
-                        if fetched:
+                        if fetched is None:
                             try:
-                                save_model_cache(fetched)
-                            except OSError as exc:
-                                err_console.print(
-                                    f"[yellow]Warning: failed to save model cache: {escape(str(exc))}[/]"
+                                save_model_cache(
+                                    current.models, etag=new_etag or current.etag
                                 )
-                        merged, _ = load_model_catalog()
-                        by_id = {m.id: m for m in merged}
-                        info = by_id.get(session.model)
-                        if info is not None and info.context_length:
-                            context_window = info.context_length
-                            session.context_window = info.context_length
-                        err_console.print(f"[dim]refreshed {len(merged)} models[/]")
+                            except OSError:
+                                pass
+                            err_console.print(
+                                f"[dim]models up to date ({len(current.models)})[/]"
+                            )
+                        else:
+                            if fetched:
+                                try:
+                                    save_model_cache(fetched, etag=new_etag)
+                                except OSError as exc:
+                                    err_console.print(
+                                        f"[yellow]Warning: failed to save model cache: {escape(str(exc))}[/]"
+                                    )
+                            merged = load_model_catalog().models
+                            by_id = {m.id: m for m in merged}
+                            info = by_id.get(session.model)
+                            if info is not None and info.context_length:
+                                context_window = info.context_length
+                                session.context_window = info.context_length
+                            err_console.print(f"[dim]refreshed {len(merged)} models[/]")
                 else:
                     new_model = " ".join(cmd_args).strip()
                     session.model = new_model
-                    catalog, _ = load_model_catalog()
+                    catalog = load_model_catalog().models
                     info = next((m for m in catalog if m.id == new_model), None)
                     if info is not None and info.context_length:
                         context_window = info.context_length

@@ -151,9 +151,10 @@ class ShunyaApp(App[None]):
         self._requested_theme = theme
         self._requested_logo = logo if logo in _LOGO_MODE_IDS else DEFAULT_LOGO
         self._shunya_themes: list[str] = [DEFAULT_THEME.name]
-        catalog, fetched_at = load_model_catalog()
-        self._models: dict[str, ModelInfo] = {m.id: m for m in catalog}
-        self._models_fetched_at = fetched_at
+        catalog = load_model_catalog()
+        self._models: dict[str, ModelInfo] = {m.id: m for m in catalog.models}
+        self._models_fetched_at = catalog.fetched_at
+        self._models_etag = catalog.etag
         self._known_models: list[str] = list(
             dict.fromkeys([session.model, *self._models.keys(), DEFAULT_MODEL])
         )
@@ -193,13 +194,21 @@ class ShunyaApp(App[None]):
         )
         self.screen.set_class(not has_custom_border, "theme-native-accent")
 
+    def _model_display_name(self, model_id: str) -> str:
+        info = self._models.get(model_id)
+        if info is not None and info.display_name:
+            return info.display_name
+        return model_id
+
     def _render_chrome(self) -> None:
         self._sync_theme_accent_class()
         self.query_one("#footer-workspace", Static).update(
             self._header_workspace_label()
         )
         mode = self.session.permissions.mode
-        footer_parts: list[tuple[str, str]] = [(self.session.model, "$text-muted")]
+        footer_parts: list[tuple[str, str]] = [
+            (self._model_display_name(self.session.model), "$text-muted")
+        ]
         if self.session.tools_enabled:
             mode_style = "$warning" if mode == "auto" else "$text-muted"
             footer_parts.extend([("  ·  ", "$text-muted"), (mode, mode_style)])
@@ -665,24 +674,40 @@ class ShunyaApp(App[None]):
 
     async def _refresh_models(self, *, silent: bool = False) -> None:
         try:
-            fetched = await self.session.client.list_models()
+            fetched, new_etag = await self.session.client.list_models(
+                etag=self._models_etag
+            )
         except APIError as exc:
             if not silent:
                 await self._post_notice(f"Failed to refresh models: {exc}")
             return
+
+        if fetched is None:
+            # 304 Not Modified: keep cached list and bump fetched_at timestamp.
+            try:
+                self._models_fetched_at = save_model_cache(
+                    list(self._models.values()), etag=new_etag or self._models_etag
+                )
+            except OSError:
+                pass
+            if not silent:
+                await self._post_notice(f"models up to date ({len(self._models)})")
+            return
+
         if not fetched:
             if not silent:
                 await self._post_notice("Model list endpoint returned no chat models.")
             return
         try:
-            save_model_cache(fetched)
+            save_model_cache(fetched, etag=new_etag)
         except OSError as exc:
             if not silent:
                 await self._post_notice(f"Could not save model cache: {exc}")
         # Reload through load_model_catalog so ~/.shunya/models.json overrides apply.
-        merged, fetched_at = load_model_catalog()
-        self._models = {m.id: m for m in merged}
-        self._models_fetched_at = fetched_at
+        catalog = load_model_catalog()
+        self._models = {m.id: m for m in catalog.models}
+        self._models_fetched_at = catalog.fetched_at
+        self._models_etag = catalog.etag
         self._sync_known_models()
         active_info = self._models.get(self.session.model)
         if active_info is not None and active_info.context_length:

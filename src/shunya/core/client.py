@@ -90,10 +90,22 @@ class LLMClient:
     async def __aexit__(self, *_: object) -> None:
         await self.aclose()
 
-    async def list_models(self, *, timeout: float = 8.0) -> list[ModelInfo]:
-        """Fetch and normalize available chat-completion models from /models."""
+    async def list_models(
+        self,
+        *,
+        etag: str | None = None,
+        timeout: float = 8.0,
+    ) -> tuple[list[ModelInfo] | None, str | None]:
+        """Fetch serverless chat models from /models with optional ETag revalidation.
+
+        Returns ``(None, etag)`` on HTTP 304 Not Modified; otherwise returns
+        ``(models, response_etag)``.
+        """
+        headers = {"If-None-Match": etag} if etag else None
         try:
-            resp = await self._http.get("/models", timeout=timeout)
+            resp = await self._http.get("/models", headers=headers, timeout=timeout)
+            if resp.status_code == 304:
+                return None, etag
             resp.raise_for_status()
         except httpx2.HTTPStatusError as exc:
             detail = exc.response.text.strip()[:300]
@@ -107,7 +119,8 @@ class LLMClient:
             data = resp.json()
         except ValueError as exc:
             raise APIError(f"Sarvam API returned invalid models JSON: {exc}") from exc
-        return normalize_api_models(data)
+        resp_etag = resp.headers.get("etag")
+        return normalize_api_models(data), (resp_etag.strip() if resp_etag else None)
 
     async def chat(
         self,
