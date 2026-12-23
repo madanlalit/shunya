@@ -176,6 +176,7 @@ def _repl_settings_picker(session: AgentSession) -> None:
     err_console.print("[bold]Settings:[/]")
     err_console.print(f"  [1] permissions  ({escape(session.permissions.mode)})")
     err_console.print("  [2] theme        (TUI only)")
+    err_console.print("  [3] logo         (TUI only)")
     try:
         choice = err_console.input(
             "[dim]Select setting (Enter to cancel): [/]"
@@ -206,6 +207,8 @@ def _repl_settings_picker(session: AgentSession) -> None:
             err_console.print("[dim]permissions: auto[/]")
     elif choice in ("2", "theme"):
         err_console.print("[dim]Theme switching is available in the TUI (--tui).[/]")
+    elif choice in ("3", "logo"):
+        err_console.print("[dim]Logo switching is available in the TUI (--tui).[/]")
 
 
 async def run_repl(
@@ -318,9 +321,13 @@ async def run_repl(
                     err_console.print(
                         "[dim]Theme switching is available in the TUI (--tui).[/]"
                     )
+                elif cmd_args[0].lower() == "logo":
+                    err_console.print(
+                        "[dim]Logo switching is available in the TUI (--tui).[/]"
+                    )
                 else:
                     err_console.print(
-                        f"[dim]Unknown setting: {escape(cmd_args[0])} (available: permissions, theme)[/]"
+                        f"[dim]Unknown setting: {escape(cmd_args[0])} (available: permissions, theme, logo)[/]"
                     )
             else:
                 err_console.print(f"[dim]Unknown command: /{escape(cmd_name)}[/]")
@@ -508,6 +515,7 @@ async def _amain(args: argparse.Namespace) -> int:
                 return await run_tui(
                     session,
                     theme=config.theme,
+                    logo=config.logo,
                     context_window=config.context_window,
                     resume_tool_meta=loaded.tool_meta if loaded is not None else None,
                     resume_reasoning=(

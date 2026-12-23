@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
+import re
+import tempfile
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,6 +21,14 @@ DEFAULT_BASE_URL = "https://api.sarvam.ai/v2"
 DEFAULT_MODEL = "sarvam-105b"
 DEFAULT_TIMEOUT = 120.0
 DEFAULT_THEME = "shunya-dark"
+DEFAULT_LOGO = "orbit"
+LOGO_MODE_CHOICES: tuple[str, ...] = (
+    "orbit",
+    "breath",
+    "wave",
+    "pendulum",
+    "counter",
+)
 DEFAULT_CONTEXT_WINDOW = 128_000
 
 
@@ -73,6 +84,69 @@ def _require_positive_int(
     return val
 
 
+def save_config_value(
+    key: str,
+    value: str,
+    *,
+    config_path: Path = CONFIG_PATH,
+) -> None:
+    """Persist a top-level string key in config_path while preserving other content."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", key):
+        raise ConfigError(f"Invalid config key: {key!r}.")
+
+    existing = ""
+    if config_path.is_file():
+        try:
+            existing = config_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ConfigError(f"Failed to read {config_path}: {exc}") from exc
+
+    assignment = f"{key} = {json.dumps(value)}"
+    key_pattern = re.compile(rf"^\s*{re.escape(key)}\s*=")
+    table_pattern = re.compile(r"^\s*\[")
+
+    lines = existing.splitlines(keepends=True)
+    split_idx = next(
+        (idx for idx, line in enumerate(lines) if table_pattern.match(line)),
+        len(lines),
+    )
+    top_lines = lines[:split_idx]
+    rest_lines = lines[split_idx:]
+
+    replaced = False
+    for idx, line in enumerate(top_lines):
+        if key_pattern.match(line):
+            ending = "\n" if line.endswith("\n") else ""
+            top_lines[idx] = f"{assignment}{ending}"
+            replaced = True
+            break
+
+    if not replaced:
+        if top_lines and not top_lines[-1].endswith("\n"):
+            top_lines[-1] += "\n"
+        if rest_lines and top_lines and top_lines[-1].strip():
+            top_lines.append(f"{assignment}\n\n")
+        else:
+            top_lines.append(f"{assignment}\n")
+
+    updated = "".join(top_lines) + "".join(rest_lines)
+    try:
+        tomllib.loads(updated)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"Refusing to write invalid TOML to {config_path}: {exc}") from exc
+
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=config_path.parent, prefix=".config.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(updated)
+        os.replace(tmp_path, config_path)
+    except OSError as exc:
+        tmp_path.unlink(missing_ok=True)
+        raise ConfigError(f"Failed to write {config_path}: {exc}") from exc
+
+
 @dataclass(frozen=True)
 class LLMConfig:
     """Resolved runtime settings from ~/.shunya/config.toml, CLI flags, and SARVAM_API_KEY."""
@@ -82,6 +156,7 @@ class LLMConfig:
     model: str = DEFAULT_MODEL
     timeout: float = DEFAULT_TIMEOUT
     theme: str = DEFAULT_THEME
+    logo: str = DEFAULT_LOGO
     context_window: int = DEFAULT_CONTEXT_WINDOW
 
     @classmethod
@@ -118,6 +193,13 @@ class LLMConfig:
             data, "timeout", DEFAULT_TIMEOUT, config_path
         )
         resolved_theme = _require_str(data, "theme", DEFAULT_THEME, config_path)
+        resolved_logo = _require_str(data, "logo", DEFAULT_LOGO, config_path).lower()
+        if resolved_logo not in LOGO_MODE_CHOICES:
+            valid = ", ".join(LOGO_MODE_CHOICES)
+            raise ConfigError(
+                f"Invalid 'logo' in {config_path}: {resolved_logo!r}. "
+                f"Expected one of: {valid}."
+            )
         resolved_window = _require_positive_int(
             data, "context_window", DEFAULT_CONTEXT_WINDOW, config_path
         )
@@ -128,5 +210,6 @@ class LLMConfig:
             model=resolved_model,
             timeout=resolved_timeout,
             theme=resolved_theme,
+            logo=resolved_logo,
             context_window=resolved_window,
         )

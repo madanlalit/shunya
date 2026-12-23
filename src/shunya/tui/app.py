@@ -20,9 +20,12 @@ from textual.widgets import Rule, Static, TextArea
 from textual.worker import Worker
 
 from shunya.config import (
+    ConfigError,
     DEFAULT_CONTEXT_WINDOW,
+    DEFAULT_LOGO,
     DEFAULT_MODEL,
     DEFAULT_THEME as DEFAULT_THEME_NAME,
+    save_config_value,
 )
 from shunya.core.agent import (
     AgentEvent,
@@ -68,7 +71,9 @@ from shunya.tui.widgets import (
     ToolCallCard,
     UsagePanel,
 )
-from shunya.tui.widgets.logo import SPINNER_FRAMES
+from shunya.tui.widgets.logo import LOGO_MODES, SPINNER_FRAMES
+
+_LOGO_MODE_IDS = tuple(mode_id for mode_id, _, _ in LOGO_MODES)
 
 FLUSH_INTERVAL = 0.05
 
@@ -121,6 +126,7 @@ class ShunyaApp(App[None]):
         session: AgentSession,
         *,
         theme: str = DEFAULT_THEME_NAME,
+        logo: str = DEFAULT_LOGO,
         context_window: int = DEFAULT_CONTEXT_WINDOW,
         resume_tool_meta: dict[str, deque[ToolReplayMeta]] | None = None,
         resume_reasoning: dict[int, str] | None = None,
@@ -136,6 +142,7 @@ class ShunyaApp(App[None]):
         self._draining_events = False
         self._spinner_index = 0
         self._requested_theme = theme
+        self._requested_logo = logo if logo in _LOGO_MODE_IDS else DEFAULT_LOGO
         self._shunya_themes: list[str] = [DEFAULT_THEME.name]
         self._known_models: list[str] = list(
             dict.fromkeys([session.model, DEFAULT_MODEL])
@@ -148,6 +155,7 @@ class ShunyaApp(App[None]):
                 "settings",
                 "settings:permissions",
                 "settings:theme",
+                "settings:logo",
                 "resume",
                 "model",
             ]
@@ -191,7 +199,7 @@ class ShunyaApp(App[None]):
     def compose(self) -> ComposeResult:
         with Vertical(id="shell"):
             with Vertical(id="chat-panel"):
-                yield ShunyaLogo(id="empty-state")
+                yield ShunyaLogo(mode=self._requested_logo, id="empty-state")
                 yield VerticalScroll(id="transcript", classes="hidden")
             yield ApprovalBar(id="approval-bar", classes="hidden")
             yield UsagePanel(id="usage-panel", classes="hidden")
@@ -553,6 +561,11 @@ class ShunyaApp(App[None]):
                 label="theme",
                 meta=self.theme,
             ),
+            PickerOption(
+                id="logo",
+                label="logo",
+                meta=self.query_one("#empty-state", ShunyaLogo).mode,
+            ),
         ]
         await self.query_one("#option-picker", OptionPicker).show_options(
             "settings",
@@ -598,6 +611,24 @@ class ShunyaApp(App[None]):
         ]
         await self.query_one("#option-picker", OptionPicker).show_options(
             "settings · theme",
+            options,
+            hint="↑/↓ move · enter select · esc back",
+        )
+
+    async def _open_logo_picker(self) -> None:
+        self._picker_mode = "settings:logo"
+        current = self.query_one("#empty-state", ShunyaLogo).mode
+        options = [
+            PickerOption(
+                id=mode_id,
+                label=mode_id,
+                meta=desc,
+                active=(mode_id == current),
+            )
+            for mode_id, desc, _ in LOGO_MODES
+        ]
+        await self.query_one("#option-picker", OptionPicker).show_options(
+            "settings · logo",
             options,
             hint="↑/↓ move · enter select · esc back",
         )
@@ -648,7 +679,7 @@ class ShunyaApp(App[None]):
         )
 
     async def _handle_picker_cancel(self) -> None:
-        if self._picker_mode in ("settings:permissions", "settings:theme"):
+        if self._picker_mode in ("settings:permissions", "settings:theme", "settings:logo"):
             await self._open_settings_picker()
         else:
             self._close_picker()
@@ -660,6 +691,8 @@ class ShunyaApp(App[None]):
                 await self._open_permissions_picker()
             elif option_id == "theme":
                 await self._open_theme_picker()
+            elif option_id == "logo":
+                await self._open_logo_picker()
             return
 
         if mode == "settings:permissions":
@@ -674,6 +707,12 @@ class ShunyaApp(App[None]):
             if option_id in self._shunya_themes:
                 self.theme = option_id
                 self._close_picker()
+            return
+
+        if mode == "settings:logo":
+            if option_id in _LOGO_MODE_IDS:
+                self._close_picker()
+                await self._apply_logo_mode(option_id)
             return
 
         if mode == "model":
@@ -776,11 +815,29 @@ class ShunyaApp(App[None]):
                     return
                 self.theme = target
                 return
+            if key == "logo":
+                if len(args) < 2:
+                    await self._open_logo_picker()
+                    return
+                target = args[1].lower()
+                if target not in _LOGO_MODE_IDS:
+                    valid = ", ".join(_LOGO_MODE_IDS)
+                    await self._post_notice(f"Unknown logo mode: {target} (available: {valid})")
+                    return
+                await self._apply_logo_mode(target)
+                return
             await self._post_notice(
-                f"Unknown setting: {key} (available: permissions, theme)"
+                f"Unknown setting: {key} (available: permissions, theme, logo)"
             )
             return
         await self._post_notice(f"Unknown command: /{name}")
+
+    async def _apply_logo_mode(self, mode_id: str) -> None:
+        self.query_one("#empty-state", ShunyaLogo).set_mode(mode_id)
+        try:
+            save_config_value("logo", mode_id)
+        except ConfigError as exc:
+            await self._post_notice(f"Could not save logo setting: {exc}")
 
     async def on_prompt_input_submitted(self, event: PromptInput.Submitted) -> None:
         prompt = event.value.strip()
@@ -1232,6 +1289,7 @@ async def run_tui(
     session: AgentSession,
     *,
     theme: str = DEFAULT_THEME_NAME,
+    logo: str = DEFAULT_LOGO,
     context_window: int = DEFAULT_CONTEXT_WINDOW,
     resume_tool_meta: dict[str, deque[ToolReplayMeta]] | None = None,
     resume_reasoning: dict[int, str] | None = None,
@@ -1240,6 +1298,7 @@ async def run_tui(
     await ShunyaApp(
         session,
         theme=theme,
+        logo=logo,
         context_window=context_window,
         resume_tool_meta=resume_tool_meta,
         resume_reasoning=resume_reasoning,
