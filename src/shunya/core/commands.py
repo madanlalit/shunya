@@ -42,6 +42,13 @@ COMMANDS: tuple[CommandSpec, ...] = (
         takes_args=True,
     ),
     CommandSpec(
+        name="thinking",
+        description="Select thinking / reasoning effort",
+        usage="[level|default]",
+        aliases=("think", "reasoning"),
+        takes_args=True,
+    ),
+    CommandSpec(
         name="usage",
         description="Show token usage and context window %",
     ),

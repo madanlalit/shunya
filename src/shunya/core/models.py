@@ -30,6 +30,28 @@ class ModelInfo:
     pricing: dict[str, Any] | None = None
     extra: dict[str, Any] = field(default_factory=dict, repr=False)
 
+    @property
+    def supports_reasoning(self) -> bool:
+        return isinstance(self.reasoning, dict)
+
+    @property
+    def reasoning_efforts(self) -> tuple[str, ...]:
+        if not isinstance(self.reasoning, dict):
+            return ()
+        efforts = self.reasoning.get("efforts")
+        if not isinstance(efforts, list):
+            return ()
+        return tuple(
+            e.strip().lower() for e in efforts if isinstance(e, str) and e.strip()
+        )
+
+    @property
+    def default_reasoning_effort(self) -> str | None:
+        if not isinstance(self.reasoning, dict):
+            return None
+        val = self.reasoning.get("default_effort")
+        return val.strip().lower() if isinstance(val, str) and val.strip() else None
+
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
             "id": self.id,
@@ -335,6 +357,25 @@ def save_model_cache(
         tmp_path.unlink(missing_ok=True)
         raise
     return now_dt.timestamp()
+
+
+def resolve_reasoning_effort(
+    info: ModelInfo | None,
+    requested: str | None,
+) -> str | None:
+    """Clamp requested reasoning_effort to what info supports (None = model default)."""
+    if requested is None:
+        return None
+    level = requested.strip().lower()
+    if not level or level == "default":
+        return None
+    if info is None:
+        return level
+    if not info.supports_reasoning:
+        return None
+    if level in info.reasoning_efforts:
+        return level
+    return None
 
 
 def lookup_context_window(

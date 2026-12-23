@@ -165,6 +165,7 @@ class AgentSession:
     system_prompt: str = ""
     store: SessionStore | None = None
     context_window: int = DEFAULT_CONTEXT_WINDOW
+    reasoning_effort: str | None = None
     reserve_tokens: int = DEFAULT_RESERVE_TOKENS
     keep_recent_tokens: int = DEFAULT_KEEP_RECENT_TOKENS
     auto_compact: bool = True
@@ -202,6 +203,7 @@ class AgentSession:
         max_turns: int | None = None,
         store: SessionStore | None = None,
         context_window: int = DEFAULT_CONTEXT_WINDOW,
+        reasoning_effort: str | None = None,
     ) -> AgentSession:
         """Resume an AgentSession from a previously persisted LoadedSession."""
         resolved_model = model or loaded.model
@@ -218,6 +220,7 @@ class AgentSession:
             system_prompt=loaded.system_prompt,
             store=store,
             context_window=context_window,
+            reasoning_effort=reasoning_effort,
         )
         if loaded.messages:
             session.messages = list(loaded.messages)
@@ -395,6 +398,8 @@ class AgentSession:
                     "tool_choice": tool_choice,
                     "on_delta": on_delta,
                 }
+                if self.reasoning_effort is not None:
+                    chat_kwargs["reasoning_effort"] = self.reasoning_effort
                 if on_reasoning is not None:
                     chat_kwargs["on_reasoning"] = on_reasoning
                 if on_event is not None:

@@ -128,6 +128,7 @@ class LLMClient:
         model: str | None = None,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
+        reasoning_effort: str | None = None,
         on_delta: Callable[[str], None] | None = None,
         on_reasoning: Callable[[str], None] | None = None,
         on_retry: Callable[[int, int, float, str], None] | None = None,
@@ -141,6 +142,8 @@ class LLMClient:
             payload["tools"] = tools
             if tool_choice is not None:
                 payload["tool_choice"] = tool_choice
+        if reasoning_effort:
+            payload["reasoning_effort"] = reasoning_effort
         streaming = on_delta is not None or on_reasoning is not None
         if streaming:
             payload["stream"] = True

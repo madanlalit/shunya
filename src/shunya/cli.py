@@ -27,13 +27,23 @@ from shunya.core.agent import (
     ToolCallStarted,
 )
 from shunya.core.client import APIError, LLMClient
-from shunya.config import ConfigError, LLMConfig
+from shunya.config import (
+    ConfigError,
+    DEFAULT_REASONING_EFFORT_CHOICES,
+    LLMConfig,
+    delete_config_key,
+    save_config_value,
+)
 from shunya.core.commands import (
     format_usage,
     parse_permission_mode,
     parse_slash_command,
 )
-from shunya.core.models import load_model_catalog, save_model_cache
+from shunya.core.models import (
+    load_model_catalog,
+    resolve_reasoning_effort,
+    save_model_cache,
+)
 from shunya.core.permissions import ApprovalDecision, ApprovalRequest, PermissionGate
 from shunya.core.sessions import (
     LoadedSession,
@@ -305,15 +315,61 @@ async def run_repl(
                             err_console.print(f"[dim]refreshed {len(merged)} models[/]")
                 else:
                     new_model = " ".join(cmd_args).strip()
+                    switched = new_model != session.model
                     session.model = new_model
                     catalog = load_model_catalog().models
                     info = next((m for m in catalog if m.id == new_model), None)
                     if info is not None and info.context_length:
                         context_window = info.context_length
                         session.context_window = info.context_length
+                    if switched:
+                        session.reasoning_effort = None
+                        try:
+                            delete_config_key("reasoning_effort")
+                        except ConfigError as exc:
+                            err_console.print(f"[yellow]Warning: {escape(str(exc))}[/]")
                     err_console.print(
                         f"[dim]model: {escape(session.model)} ({context_window:,} ctx)[/]"
                     )
+            elif cmd_name == "thinking":
+                catalog = load_model_catalog().models
+                info = next((m for m in catalog if m.id == session.model), None)
+                if not cmd_args:
+                    current = session.reasoning_effort or (
+                        info.default_reasoning_effort if info is not None else None
+                    ) or "default"
+                    err_console.print(f"[dim]thinking: {escape(current)}[/]")
+                else:
+                    level = cmd_args[0].strip().lower()
+                    if level == "default":
+                        session.reasoning_effort = None
+                        try:
+                            delete_config_key("reasoning_effort")
+                        except ConfigError as exc:
+                            err_console.print(f"[yellow]Warning: {escape(str(exc))}[/]")
+                        err_console.print("[dim]thinking: default[/]")
+                    elif info is not None and not info.supports_reasoning:
+                        err_console.print(
+                            f"[dim]{escape(info.display_name or session.model)} does not support configurable thinking.[/]"
+                        )
+                    else:
+                        allowed = (
+                            info.reasoning_efforts
+                            if info is not None
+                            else DEFAULT_REASONING_EFFORT_CHOICES
+                        )
+                        if level not in allowed:
+                            valid = ", ".join(("default", *allowed))
+                            err_console.print(
+                                f"[dim]Unsupported thinking level: {escape(level)} (available: {valid})[/]"
+                            )
+                        else:
+                            session.reasoning_effort = level
+                            try:
+                                save_config_value("reasoning_effort", level)
+                            except ConfigError as exc:
+                                err_console.print(f"[yellow]Warning: {escape(str(exc))}[/]")
+                            err_console.print(f"[dim]thinking: {level}[/]")
             elif cmd_name == "resume":
                 store = (
                     SessionStore(session.store.directory)
@@ -340,6 +396,7 @@ async def run_repl(
                         max_turns=session.max_turns,
                         store=session.store,
                         context_window=context_window,
+                        reasoning_effort=session.reasoning_effort,
                     )
                     count = sum(1 for m in session.messages if m.get("role") != "system")
                     err_console.print(
@@ -524,6 +581,9 @@ async def _amain(args: argparse.Namespace) -> int:
 
     async with LLMClient(config) as client:
         if loaded is not None:
+            resumed_model = config.model if args.model is not None else loaded.model
+            catalog = load_model_catalog().models
+            info = next((m for m in catalog if m.id == resumed_model), None)
             session = AgentSession.from_loaded(
                 loaded,
                 client=client,
@@ -534,8 +594,11 @@ async def _amain(args: argparse.Namespace) -> int:
                 max_turns=args.max_turns,
                 store=active_store,
                 context_window=config.context_window,
+                reasoning_effort=resolve_reasoning_effort(info, config.reasoning_effort),
             )
         else:
+            catalog = load_model_catalog().models
+            info = next((m for m in catalog if m.id == config.model), None)
             session = AgentSession(
                 client=client,
                 model=config.model,
@@ -545,6 +608,7 @@ async def _amain(args: argparse.Namespace) -> int:
                 max_turns=args.max_turns,
                 store=active_store,
                 context_window=config.context_window,
+                reasoning_effort=resolve_reasoning_effort(info, config.reasoning_effort),
             )
         try:
             if args.prompt is not None:

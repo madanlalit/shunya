@@ -24,6 +24,13 @@ DEFAULT_MODEL = "sarvam-105b"
 DEFAULT_TIMEOUT = 120.0
 DEFAULT_THEME = "shunya-dark"
 DEFAULT_LOGO = "orbit"
+DEFAULT_REASONING_EFFORT_CHOICES: tuple[str, ...] = (
+    "none",
+    "low",
+    "medium",
+    "high",
+    "max",
+)
 LOGO_MODE_CHOICES: tuple[str, ...] = (
     "orbit",
     "breath",
@@ -149,6 +156,48 @@ def save_config_value(
         raise ConfigError(f"Failed to write {config_path}: {exc}") from exc
 
 
+def delete_config_key(
+    key: str,
+    *,
+    config_path: Path = CONFIG_PATH,
+) -> None:
+    """Remove a top-level key from config_path if present, preserving other content."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", key):
+        raise ConfigError(f"Invalid config key: {key!r}.")
+    if not config_path.is_file():
+        return
+    try:
+        existing = config_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigError(f"Failed to read {config_path}: {exc}") from exc
+
+    key_pattern = re.compile(rf"^\s*{re.escape(key)}\s*=")
+    table_pattern = re.compile(r"^\s*\[")
+    lines = existing.splitlines(keepends=True)
+    split_idx = next(
+        (idx for idx, line in enumerate(lines) if table_pattern.match(line)),
+        len(lines),
+    )
+    top_lines = [line for line in lines[:split_idx] if not key_pattern.match(line)]
+    if len(top_lines) == split_idx:
+        return
+    updated = "".join(top_lines) + "".join(lines[split_idx:])
+    try:
+        tomllib.loads(updated)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"Refusing to write invalid TOML to {config_path}: {exc}") from exc
+
+    fd, tmp_name = tempfile.mkstemp(dir=config_path.parent, prefix=".config.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(updated)
+        os.replace(tmp_path, config_path)
+    except OSError as exc:
+        tmp_path.unlink(missing_ok=True)
+        raise ConfigError(f"Failed to write {config_path}: {exc}") from exc
+
+
 @dataclass(frozen=True)
 class LLMConfig:
     """Resolved runtime settings from ~/.shunya/config.toml, CLI flags, and SARVAM_API_KEY."""
@@ -159,6 +208,7 @@ class LLMConfig:
     timeout: float = DEFAULT_TIMEOUT
     theme: str = DEFAULT_THEME
     logo: str = DEFAULT_LOGO
+    reasoning_effort: str | None = None
     context_window: int = DEFAULT_CONTEXT_WINDOW
 
     @classmethod
@@ -202,6 +252,20 @@ class LLMConfig:
                 f"Invalid 'logo' in {config_path}: {resolved_logo!r}. "
                 f"Expected one of: {valid}."
             )
+        resolved_reasoning: str | None = None
+        if "reasoning_effort" in data:
+            raw_reasoning = _require_str(
+                data, "reasoning_effort", "", config_path
+            ).lower()
+            if raw_reasoning != "default":
+                if raw_reasoning not in DEFAULT_REASONING_EFFORT_CHOICES:
+                    valid = ", ".join(DEFAULT_REASONING_EFFORT_CHOICES)
+                    raise ConfigError(
+                        f"Invalid 'reasoning_effort' in {config_path}: "
+                        f"{raw_reasoning!r}. Expected one of: {valid}."
+                    )
+                resolved_reasoning = raw_reasoning
+
         if "context_window" in data:
             resolved_window = _require_positive_int(
                 data, "context_window", DEFAULT_CONTEXT_WINDOW, config_path
@@ -218,5 +282,6 @@ class LLMConfig:
             timeout=resolved_timeout,
             theme=resolved_theme,
             logo=resolved_logo,
+            reasoning_effort=resolved_reasoning,
             context_window=resolved_window,
         )

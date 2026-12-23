@@ -24,7 +24,9 @@ from shunya.config import (
     DEFAULT_CONTEXT_WINDOW,
     DEFAULT_LOGO,
     DEFAULT_MODEL,
+    DEFAULT_REASONING_EFFORT_CHOICES,
     DEFAULT_THEME as DEFAULT_THEME_NAME,
+    delete_config_key,
     save_config_value,
 )
 from shunya.core.agent import (
@@ -49,6 +51,7 @@ from shunya.core.models import (
     ModelInfo,
     is_cache_stale,
     load_model_catalog,
+    resolve_reasoning_effort,
     save_model_cache,
 )
 from shunya.core.permissions import ApprovalDecision, ApprovalRequest
@@ -169,6 +172,7 @@ class ShunyaApp(App[None]):
                 "settings:logo",
                 "resume",
                 "model",
+                "thinking",
             ]
             | None
         ) = None
@@ -200,6 +204,19 @@ class ShunyaApp(App[None]):
             return info.display_name
         return model_id
 
+    def _effective_reasoning_label(self) -> str | None:
+        info = self._models.get(self.session.model)
+        if info is not None and not info.supports_reasoning:
+            return None
+        if self.session.reasoning_effort is not None:
+            return self.session.reasoning_effort
+        if info is not None:
+            if info.default_reasoning_effort:
+                return info.default_reasoning_effort
+            if info.supports_reasoning:
+                return "on"
+        return None
+
     def _render_chrome(self) -> None:
         self._sync_theme_accent_class()
         self.query_one("#footer-workspace", Static).update(
@@ -209,6 +226,9 @@ class ShunyaApp(App[None]):
         footer_parts: list[tuple[str, str]] = [
             (self._model_display_name(self.session.model), "$text-muted")
         ]
+        thinking_label = self._effective_reasoning_label()
+        if thinking_label is not None:
+            footer_parts.extend([("  ·  ", "$text-muted"), (thinking_label, "$text-muted")])
         if self.session.tools_enabled:
             mode_style = "$warning" if mode == "auto" else "$text-muted"
             footer_parts.extend([("  ·  ", "$text-muted"), (mode, mode_style)])
@@ -660,13 +680,98 @@ class ShunyaApp(App[None]):
         )
 
     def _set_active_model(self, model_id: str) -> None:
+        switched = model_id != self.session.model
         self.session.model = model_id
         info = self._models.get(model_id)
         if info is not None and info.context_length:
             self._context_window = info.context_length
             self.session.context_window = info.context_length
+        if switched:
+            self.session.reasoning_effort = None
+            try:
+                delete_config_key("reasoning_effort")
+            except ConfigError as exc:
+                self.call_later(self._post_notice, f"Could not clear thinking setting: {exc}")
         self._sync_known_models()
         self._render_chrome()
+
+    def _allowed_thinking_choices(self) -> tuple[str, ...]:
+        info = self._models.get(self.session.model)
+        if info is None:
+            return DEFAULT_REASONING_EFFORT_CHOICES
+        if not info.supports_reasoning:
+            return ()
+        return info.reasoning_efforts
+
+    async def _apply_thinking(self, raw_level: str) -> None:
+        level = raw_level.strip().lower()
+        info = self._models.get(self.session.model)
+        if level == "default":
+            self.session.reasoning_effort = None
+            try:
+                delete_config_key("reasoning_effort")
+            except ConfigError as exc:
+                await self._post_notice(f"Could not save thinking setting: {exc}")
+            self._render_chrome()
+            return
+
+        allowed = self._allowed_thinking_choices()
+        if not allowed:
+            await self._post_notice(
+                f"{self._model_display_name(self.session.model)} does not support configurable thinking."
+            )
+            return
+        if level not in allowed:
+            valid = ", ".join(("default", *allowed))
+            await self._post_notice(
+                f"Unsupported thinking level: {level} (available: {valid})"
+            )
+            return
+        self.session.reasoning_effort = level
+        try:
+            save_config_value("reasoning_effort", level)
+        except ConfigError as exc:
+            await self._post_notice(f"Could not save thinking setting: {exc}")
+        self._render_chrome()
+
+    async def _open_thinking_picker(self) -> None:
+        info = self._models.get(self.session.model)
+        if info is not None and not info.supports_reasoning:
+            await self._post_notice(
+                f"{self._model_display_name(self.session.model)} does not support configurable thinking."
+            )
+            return
+        allowed = self._allowed_thinking_choices()
+        default_meta = (
+            f"model default ({info.default_reasoning_effort})"
+            if info is not None and info.default_reasoning_effort
+            else ("thinking on (model default)" if info is not None and info.supports_reasoning else "model default")
+        )
+        current = self.session.reasoning_effort
+        options = [
+            PickerOption(
+                id="default",
+                label="default",
+                meta=default_meta,
+                active=(current is None),
+            )
+        ]
+        for effort in allowed:
+            meta = "disable thinking" if effort == "none" else ""
+            options.append(
+                PickerOption(
+                    id=effort,
+                    label=effort,
+                    meta=meta,
+                    active=(current == effort),
+                )
+            )
+        self._picker_mode = "thinking"
+        await self.query_one("#option-picker", OptionPicker).show_options(
+            f"thinking · {self._model_display_name(self.session.model)}",
+            options,
+            hint="↑/↓ move · enter select · esc close",
+        )
 
     @work(exclusive=True, group="models")
     async def _refresh_models_worker(self, *, silent: bool = True) -> None:
@@ -817,6 +922,11 @@ class ShunyaApp(App[None]):
             self._close_picker()
             return
 
+        if mode == "thinking":
+            self._close_picker()
+            await self._apply_thinking(option_id)
+            return
+
         if mode == "resume":
             self._close_picker()
             await self._resume_session(option_id)
@@ -845,6 +955,7 @@ class ShunyaApp(App[None]):
             max_turns=self.session.max_turns,
             store=active_store,
             context_window=self._context_window,
+            reasoning_effort=resolve_reasoning_effort(info, self.session.reasoning_effort),
         )
         self._history = []
         self._history_index = None
@@ -885,6 +996,12 @@ class ShunyaApp(App[None]):
                 await self._refresh_models(silent=False)
                 return
             self._set_active_model(new_model)
+            return
+        if name == "thinking":
+            if not args:
+                await self._open_thinking_picker()
+                return
+            await self._apply_thinking(args[0])
             return
         if name == "resume":
             if not args:
