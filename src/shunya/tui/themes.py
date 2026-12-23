@@ -23,6 +23,7 @@ CORAL = "#d47a7a"
 PROMPT_BORDER = "#5a5a66"
 PROMPT_BORDER_ACTIVE = "ansi_default"
 CODE_FG = "#e6e6eb"
+INLINE_CODE_FG = "#8fa8c4"
 RULE = "#45454f"
 QUOTE_RULE = "#52525e"
 USER_BG = "#26262c"
@@ -37,6 +38,7 @@ THEME_VARIABLE_DEFAULTS = {
     "shunya-prompt-border": PROMPT_BORDER,
     "shunya-prompt-border-active": PROMPT_BORDER_ACTIVE,
     "shunya-code-fg": CODE_FG,
+    "shunya-inline-code-fg": INLINE_CODE_FG,
     "shunya-rule": RULE,
     "shunya-quote-rule": QUOTE_RULE,
     "shunya-user-bg": USER_BG,

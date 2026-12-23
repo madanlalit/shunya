@@ -209,7 +209,7 @@ ShunyaMarkdown MarkdownHorizontalRule {
 /* Textual 8.2.8 drops opaque inline-code backgrounds under partial=True on
    transparent/ansi surfaces, so use a distinct quiet foreground ink. */
 #transcript ShunyaMarkdown MarkdownBlock > .code_inline {
-    color: $warning;
+    color: $shunya-inline-code-fg;
 }
 
 ShunyaMarkdown MarkdownBlock:light > .code_inline {
