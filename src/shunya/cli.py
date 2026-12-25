@@ -39,6 +39,7 @@ from shunya.core.commands import (
     parse_permission_mode,
     parse_slash_command,
 )
+from shunya.core.mentions import expand_mentions
 from shunya.core.models import (
     load_model_catalog,
     resolve_reasoning_effort,
@@ -170,7 +171,8 @@ def _pick_session(store: SessionStore, cwd: Path) -> LoadedSession | None:
 
 async def run_headless(session: AgentSession, prompt: str) -> int:
     """Run one prompt non-interactively and write the final reply to stdout."""
-    reply = await session.ask(prompt, on_event=_log_event_stderr)
+    expanded = expand_mentions(prompt, session.cwd)
+    reply = await session.ask(expanded.llm_prompt, on_event=_log_event_stderr)
     if session.last_persist_error:
         err_console.print(
             f"[yellow]Warning: failed to save session: {escape(session.last_persist_error)}[/]"
@@ -450,9 +452,14 @@ async def run_repl(
             _log_event_stderr(event, newline_before=need_newline)
             need_newline = False
 
+        expanded = expand_mentions(user_input, session.cwd)
+        if expanded.attachments:
+            labels = ", ".join(att.label for att in expanded.attachments)
+            err_console.print(f"[dim]attached: {escape(labels)}[/]")
+
         try:
             await session.ask(
-                user_input,
+                expanded.llm_prompt,
                 on_delta=on_delta,
                 on_event=on_event,
                 confirm_command=_repl_confirm,

@@ -428,6 +428,7 @@ class CommandsMixin:
         self._history_draft = ""
         self._resume_tool_meta = loaded.tool_meta
         self._resume_reasoning = loaded.reasoning_by_index
+        self._mention_index.refresh()
         await self.query_one("#transcript", VerticalScroll).remove_children()
         self._render_chrome()
         await self._replay_history()

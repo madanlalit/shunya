@@ -97,6 +97,15 @@ class PromptInput(TextArea):
     def cursor_to_end(self) -> None:
         self.move_cursor(self.document.end)
 
+    def replace_range(
+        self,
+        start: tuple[int, int],
+        end: tuple[int, int],
+        text: str,
+    ) -> None:
+        self.replace(text, start, end, maintain_selection_offset=False)
+        self.sync_height()
+
     def sync_height(self) -> None:
         try:
             wrapped_lines = self.wrapped_document.height

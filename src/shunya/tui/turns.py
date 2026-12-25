@@ -45,6 +45,7 @@ class _TurnWidgets:
     stream: Vertical
     body: ShunyaMarkdown | None
     meta: Static
+    attachments: Static | None = None
     has_tool_cards: bool = False
     active_cards: dict[str, deque[ToolCallCard]] = field(default_factory=dict)
 
@@ -334,6 +335,8 @@ class TurnsMixin:
             if not turn.widgets.has_tool_cards:
                 await turn.widgets.container.remove()
                 await turn.widgets.user_message.remove()
+                if turn.widgets.attachments is not None:
+                    await turn.widgets.attachments.remove()
             else:
                 turn.widgets.meta.update(Content.assemble(("failed", "$error")))
                 turn.widgets.meta.remove_class("hidden")

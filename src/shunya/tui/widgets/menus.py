@@ -13,6 +13,7 @@ from textual.message import Message
 from textual.widgets import Label
 
 from shunya.core.commands import CommandSpec
+from shunya.core.mentions import MentionItem
 
 @dataclass(frozen=True)
 class PickerOption:
@@ -300,6 +301,122 @@ class OptionPicker(Vertical):
                     opt = self._options[idx]
                     event.stop()
                     self.post_message(self.Selected(opt.id))
+                return
+
+
+class MentionMenu(Vertical):
+    """Compact fuzzy autocomplete popup for @file mentions."""
+
+    class Picked(Message):
+        """Posted when the user clicks a mention suggestion row."""
+
+        def __init__(self, item: MentionItem) -> None:
+            super().__init__()
+            self.item = item
+
+    DEFAULT_CSS = """
+    MentionMenu {
+        width: 100%;
+        height: auto;
+        max-height: 12;
+        margin: 1 0 0 0;
+        padding: 0 1;
+        background: $panel;
+        border: solid $shunya-rule;
+    }
+
+    MentionMenu.hidden {
+        display: none;
+    }
+
+    MentionMenu > .mention-scroll {
+        width: 100%;
+        height: auto;
+        max-height: 10;
+        overflow-y: auto;
+        scrollbar-size-vertical: 1;
+    }
+
+    MentionMenu > .mention-scroll > .mention-row {
+        width: 100%;
+        height: 1;
+        padding: 0 1;
+    }
+
+    MentionMenu > .mention-scroll > .mention-row.selected {
+        background: $shunya-code-bg;
+    }
+
+    MentionMenu > .mention-scroll > .mention-row > .mention-label {
+        width: 1fr;
+        height: 1;
+        color: $foreground;
+    }
+    """
+
+    def __init__(self, *, id: str | None = None, classes: str | None = None) -> None:
+        super().__init__(id=id, classes=classes)
+        self._items: list[MentionItem] = []
+        self._index = 0
+
+    @property
+    def is_open(self) -> bool:
+        return not self.has_class("hidden") and bool(self._items)
+
+    def compose(self) -> ComposeResult:
+        yield VerticalScroll(classes="mention-scroll")
+
+    def selected(self) -> MentionItem | None:
+        if not self._items:
+            return None
+        return self._items[self._index]
+
+    async def set_items(self, items: list[MentionItem]) -> None:
+        self._items = list(items)
+        self._index = 0
+        scroll = self.query_one(".mention-scroll", VerticalScroll)
+        await scroll.remove_children()
+        if not self._items:
+            self.add_class("hidden")
+            return
+        rows = [
+            Horizontal(
+                Label(item.label, classes="mention-label"),
+                id=f"mention-opt-{idx}",
+                classes="mention-row selected" if idx == 0 else "mention-row",
+            )
+            for idx, item in enumerate(self._items)
+        ]
+        await scroll.mount(*rows)
+        self.remove_class("hidden")
+        self._scroll_selected_into_view()
+
+    def move(self, delta: int) -> None:
+        if not self._items:
+            return
+        self._index = (self._index + delta) % len(self._items)
+        for idx, row in enumerate(self.query(".mention-row")):
+            row.set_class(idx == self._index, "selected")
+        self._scroll_selected_into_view()
+
+    def _scroll_selected_into_view(self) -> None:
+        with suppress(NoMatches):
+            row = self.query_one(f"#mention-opt-{self._index}", Horizontal)
+            row.scroll_visible(animate=False)
+
+    def hide(self) -> None:
+        self._items = []
+        self._index = 0
+        self.add_class("hidden")
+
+    def on_click(self, event: events.Click) -> None:
+        for node in event.widget.ancestors_with_self:
+            if node.id and node.id.startswith("mention-opt-"):
+                with suppress(ValueError, IndexError):
+                    idx = int(node.id.removeprefix("mention-opt-"))
+                    item = self._items[idx]
+                    event.stop()
+                    self.post_message(self.Picked(item))
                 return
 
 

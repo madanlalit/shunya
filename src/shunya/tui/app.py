@@ -27,6 +27,13 @@ from shunya.config import (
 from shunya.core.agent import AgentEvent, AgentSession
 from shunya.core.compaction import extract_compaction_summary
 from shunya.core.commands import match_commands, parse_slash_command
+from shunya.core.mentions import (
+    ActiveMention,
+    MentionIndex,
+    MentionItem,
+    expand_mentions,
+    find_active_mention,
+)
 from shunya.core.models import ModelInfo, is_cache_stale, load_model_catalog
 from shunya.core.permissions import ApprovalDecision
 from shunya.core.sessions import ToolReplayMeta
@@ -44,6 +51,7 @@ from shunya.tui.turns import FLUSH_INTERVAL, TurnsMixin, _Turn, _TurnWidgets
 from shunya.tui.widgets import (
     ApprovalBar,
     ContextRing,
+    MentionMenu,
     OptionPicker,
     PromptInput,
     ShunyaLogo,
@@ -119,6 +127,8 @@ class ShunyaApp(CommandsMixin, TurnsMixin, App[None]):
         self._history: list[str] = []
         self._history_index: int | None = None
         self._history_draft = ""
+        self._mention_index = MentionIndex(session.cwd)
+        self._active_mention: ActiveMention | None = None
 
     @property
     def _busy(self) -> bool:
@@ -183,6 +193,7 @@ class ShunyaApp(CommandsMixin, TurnsMixin, App[None]):
             yield ApprovalBar(id="approval-bar", classes="hidden")
             yield UsagePanel(id="usage-panel", classes="hidden")
             yield OptionPicker(id="option-picker", classes="hidden")
+            yield MentionMenu(id="mention-menu", classes="hidden")
             yield SlashMenu(id="slash-menu", classes="hidden")
             with Horizontal(id="input-panel"):
                 yield Static("›", id="prompt-glyph")
@@ -249,14 +260,23 @@ class ShunyaApp(CommandsMixin, TurnsMixin, App[None]):
                     continue
                 content = msg.get("content")
                 text = content if isinstance(content, str) else ""
-                if text and (not self._history or self._history[-1] != text):
-                    self._history.append(text)
+                display_text, attached_labels = _split_attached_context(text)
+                if display_text and (not self._history or self._history[-1] != display_text):
+                    self._history.append(display_text)
                 await transcript.mount(
                     Horizontal(
-                        Static(text, markup=False, classes="user-text"),
+                        Static(display_text, markup=False, classes="user-text"),
                         classes="user-message",
                     )
                 )
+                if attached_labels:
+                    await transcript.mount(
+                        Static(
+                            f"attached: {', '.join(attached_labels)}",
+                            markup=False,
+                            classes="user-attachments",
+                        )
+                    )
             elif role == "assistant":
                 if active_stream is None:
                     active_stream = Vertical(classes="assistant-stream")
@@ -366,6 +386,33 @@ class ShunyaApp(CommandsMixin, TurnsMixin, App[None]):
                 return True
             return False
 
+        mention_menu = self.query_one("#mention-menu", MentionMenu)
+        if mention_menu.is_open:
+            key = event.key
+            if key == "up":
+                mention_menu.move(-1)
+                event.stop()
+                event.prevent_default()
+                return True
+            if key == "down":
+                mention_menu.move(1)
+                event.stop()
+                event.prevent_default()
+                return True
+            if key in ("tab", "enter"):
+                item = mention_menu.selected()
+                if item is not None:
+                    self._apply_mention_choice(item)
+                event.stop()
+                event.prevent_default()
+                return True
+            if key == "escape":
+                self._hide_mention_menu()
+                event.stop()
+                event.prevent_default()
+                return True
+            return False
+
         menu = self.query_one("#slash-menu", SlashMenu)
         if menu.is_open:
             key = event.key
@@ -467,6 +514,28 @@ class ShunyaApp(CommandsMixin, TurnsMixin, App[None]):
         self._history_index = None
         self._history_draft = ""
 
+    def _hide_mention_menu(self) -> None:
+        self._active_mention = None
+        self.query_one("#mention-menu", MentionMenu).hide()
+
+    def _apply_mention_choice(self, item: MentionItem) -> None:
+        mention = self._active_mention
+        self._hide_mention_menu()
+        if mention is None:
+            return
+        prompt_input = self.query_one("#prompt", PromptInput)
+        # Trailing space after files; none after directories so step-through keeps going.
+        suffix = "" if item.insert.endswith("/") else " "
+        prompt_input.replace_range(
+            (mention.row, mention.start_col),
+            (mention.row, mention.end_col),
+            f"@{item.insert}{suffix}",
+        )
+        prompt_input.focus()
+
+    async def on_mention_menu_picked(self, event: MentionMenu.Picked) -> None:
+        self._apply_mention_choice(event.item)
+
     async def on_text_area_changed(self, event: TextArea.Changed) -> None:
         if event.text_area.id != "prompt":
             return
@@ -474,16 +543,25 @@ class ShunyaApp(CommandsMixin, TurnsMixin, App[None]):
         val = event.text_area.text
         if val:
             self.query_one("#usage-panel", UsagePanel).hide()
-        if (
-            self._busy
-            or self._picker_mode is not None
-            or not val.startswith("/")
-            or " " in val
-            or "\n" in val
-        ):
+        if self._busy or self._picker_mode is not None:
             menu.hide()
+            self._hide_mention_menu()
             return
-        await menu.set_items(match_commands(val[1:]))
+        if val.startswith("/") and " " not in val and "\n" not in val:
+            self._hide_mention_menu()
+            await menu.set_items(match_commands(val[1:]))
+            return
+        menu.hide()
+        row, col = event.text_area.cursor_location
+        lines = event.text_area.document.lines
+        line_text = lines[row] if 0 <= row < len(lines) else ""
+        active = find_active_mention(line_text, row, col)
+        if active is None:
+            self._hide_mention_menu()
+            return
+        self._active_mention = active
+        items = self._mention_index.search(active.query, limit=12)
+        await self.query_one("#mention-menu", MentionMenu).set_items(items)
 
     async def on_slash_menu_picked(self, event: SlashMenu.Picked) -> None:
         prompt_input = self.query_one("#prompt", PromptInput)
@@ -531,11 +609,15 @@ class ShunyaApp(CommandsMixin, TurnsMixin, App[None]):
             self._record_history(prompt)
             event.prompt.value = ""
             self.query_one("#slash-menu", SlashMenu).hide()
+            self._hide_mention_menu()
             await self._execute_slash_command(parsed[0], parsed[1])
             return
 
         self._record_history(prompt)
         self.query_one("#slash-menu", SlashMenu).hide()
+        self._hide_mention_menu()
+
+        expanded = expand_mentions(prompt, self.session.cwd)
 
         event.prompt.value = ""
         event.prompt.disabled = True
@@ -544,10 +626,19 @@ class ShunyaApp(CommandsMixin, TurnsMixin, App[None]):
 
         transcript = self.query_one("#transcript", VerticalScroll)
         user_message = Horizontal(
-            Static(prompt, markup=False, classes="user-text"),
+            Static(expanded.display_prompt, markup=False, classes="user-text"),
             classes="user-message",
         )
         await transcript.mount(user_message)
+        attachments_widget: Static | None = None
+        if expanded.attachments:
+            labels = ", ".join(att.label for att in expanded.attachments)
+            attachments_widget = Static(
+                f"attached: {labels}",
+                markup=False,
+                classes="user-attachments",
+            )
+            await transcript.mount(attachments_widget)
 
         body = ShunyaMarkdown("", classes="assistant-body hidden")
         stream = Vertical(body, classes="assistant-stream")
@@ -562,6 +653,7 @@ class ShunyaApp(CommandsMixin, TurnsMixin, App[None]):
                 stream=stream,
                 body=body,
                 meta=meta,
+                attachments=attachments_widget,
             ),
             prompt=prompt,
             start=time.monotonic(),
@@ -573,7 +665,7 @@ class ShunyaApp(CommandsMixin, TurnsMixin, App[None]):
         self._scroll_to_bottom(force=True)
         self._update_context_usage()
 
-        self._worker = self._run_turn(prompt)
+        self._worker = self._run_turn(expanded.llm_prompt)
 
     def on_context_ring_clicked(self, event: ContextRing.Clicked) -> None:
         panel = self.query_one("#usage-panel", UsagePanel)
@@ -582,6 +674,7 @@ class ShunyaApp(CommandsMixin, TurnsMixin, App[None]):
             self.query_one("#prompt", PromptInput).focus()
         else:
             self.query_one("#slash-menu", SlashMenu).hide()
+            self._hide_mention_menu()
             self._close_picker()
             panel.show_usage(self.session, self._context_window)
 
@@ -613,6 +706,7 @@ class ShunyaApp(CommandsMixin, TurnsMixin, App[None]):
         if self._busy:
             return
         self.query_one("#slash-menu", SlashMenu).hide()
+        self._hide_mention_menu()
         self.query_one("#usage-panel", UsagePanel).hide()
         self._close_picker()
         transcript = self.query_one("#transcript", VerticalScroll)
@@ -620,8 +714,26 @@ class ShunyaApp(CommandsMixin, TurnsMixin, App[None]):
         transcript.add_class("hidden")
         self.query_one("#empty-state", ShunyaLogo).show()
         self.session.reset()
+        self._mention_index.refresh()
         self._reset_turn_state()
         self._update_context_usage()
+
+
+def _split_attached_context(text: str) -> tuple[str, list[str]]:
+    """Strip appended <attached-context> block for clean transcript replay."""
+    marker = "\n\n<attached-context>\n"
+    if marker not in text or not text.rstrip().endswith("</attached-context>"):
+        return text, []
+    head, block = text.split(marker, 1)
+    labels: list[str] = []
+    for line in block.splitlines():
+        if line.startswith("### "):
+            label = line[4:].strip()
+            if " (line" in label:
+                label = label.split(" (line", 1)[0]
+            if label:
+                labels.append(label)
+    return head, labels
 
 
 async def run_tui(

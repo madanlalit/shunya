@@ -44,6 +44,14 @@ Screen {
     color: $foreground;
 }
 
+.user-attachments {
+    width: 1fr;
+    height: auto;
+    margin: 0;
+    padding: 0 1;
+    color: $text-muted;
+}
+
 .assistant-message {
     height: auto;
     margin: 0;
