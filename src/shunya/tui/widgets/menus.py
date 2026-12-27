@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import suppress
 from dataclasses import dataclass
 
@@ -77,6 +78,8 @@ class SlashMenu(Vertical):
         super().__init__(id=id, classes=classes)
         self._items: list[CommandSpec] = []
         self._index = 0
+        self._render_lock = asyncio.Lock()
+        self._render_gen = 0
 
     @property
     def is_open(self) -> bool:
@@ -88,26 +91,33 @@ class SlashMenu(Vertical):
         return self._items[self._index]
 
     async def set_items(self, items: list[CommandSpec]) -> None:
-        self._items = list(items)
-        self._index = 0
-        await self.remove_children()
-        if not self._items:
-            self.add_class("hidden")
-            return
-        rows = []
-        for idx, spec in enumerate(self._items):
-            label = f"/{spec.name}"
-            if spec.usage:
-                label += f" {spec.usage}"
-            row = Horizontal(
-                Label(label, classes="slash-name"),
-                Label(spec.description, classes="slash-desc"),
-                id=f"slash-opt-{idx}",
-                classes="slash-row selected" if idx == 0 else "slash-row",
-            )
-            rows.append(row)
-        await self.mount(*rows)
-        self.remove_class("hidden")
+        self._render_gen += 1
+        gen = self._render_gen
+        async with self._render_lock:
+            if gen != self._render_gen:
+                return
+            self._items = list(items)
+            self._index = 0
+            await self.remove_children()
+            if gen != self._render_gen:
+                return
+            if not self._items:
+                self.add_class("hidden")
+                return
+            rows = []
+            for idx, spec in enumerate(self._items):
+                label = f"/{spec.name}"
+                if spec.usage:
+                    label += f" {spec.usage}"
+                row = Horizontal(
+                    Label(label, markup=False, classes="slash-name"),
+                    Label(spec.description, markup=False, classes="slash-desc"),
+                    id=f"slash-opt-{idx}",
+                    classes="slash-row selected" if idx == 0 else "slash-row",
+                )
+                rows.append(row)
+            await self.mount(*rows)
+            self.remove_class("hidden")
 
     def move(self, delta: int) -> None:
         if not self._items:
@@ -117,6 +127,7 @@ class SlashMenu(Vertical):
             row.set_class(idx == self._index, "selected")
 
     def hide(self) -> None:
+        self._render_gen += 1
         self._items = []
         self._index = 0
         self.add_class("hidden")
@@ -222,6 +233,8 @@ class OptionPicker(Vertical):
         super().__init__(id=id, classes=classes)
         self._options: list[PickerOption] = []
         self._index = 0
+        self._render_lock = asyncio.Lock()
+        self._render_gen = 0
 
     @property
     def is_open(self) -> bool:
@@ -229,8 +242,8 @@ class OptionPicker(Vertical):
 
     def compose(self) -> ComposeResult:
         with Horizontal(classes="picker-header"):
-            yield Label("", classes="picker-title")
-            yield Label("", classes="picker-hint")
+            yield Label("", markup=False, classes="picker-title")
+            yield Label("", markup=False, classes="picker-hint")
         yield VerticalScroll(classes="picker-scroll")
 
     def selected(self) -> PickerOption | None:
@@ -245,35 +258,42 @@ class OptionPicker(Vertical):
         *,
         hint: str = "↑/↓ move · enter select · esc close",
     ) -> None:
-        self._options = list(options)
-        # Focus the currently active item when available.
-        self._index = next(
-            (i for i, opt in enumerate(self._options) if opt.active),
-            0,
-        )
-        self.query_one(".picker-title", Label).update(title)
-        self.query_one(".picker-hint", Label).update(hint)
-        scroll = self.query_one(".picker-scroll", VerticalScroll)
-        await scroll.remove_children()
-        rows = []
-        for idx, opt in enumerate(self._options):
-            cls = ["picker-row"]
-            if idx == self._index:
-                cls.append("selected")
-            if opt.active:
-                cls.append("active")
-            rows.append(
-                Horizontal(
-                    Label("●" if opt.active else " ", classes="picker-mark"),
-                    Label(opt.label, classes="picker-label"),
-                    Label(opt.meta, classes="picker-meta"),
-                    id=f"picker-opt-{idx}",
-                    classes=" ".join(cls),
-                )
+        self._render_gen += 1
+        gen = self._render_gen
+        async with self._render_lock:
+            if gen != self._render_gen:
+                return
+            self._options = list(options)
+            # Focus the currently active item when available.
+            self._index = next(
+                (i for i, opt in enumerate(self._options) if opt.active),
+                0,
             )
-        await scroll.mount(*rows)
-        self.remove_class("hidden")
-        self._scroll_selected_into_view()
+            self.query_one(".picker-title", Label).update(title)
+            self.query_one(".picker-hint", Label).update(hint)
+            scroll = self.query_one(".picker-scroll", VerticalScroll)
+            await scroll.remove_children()
+            if gen != self._render_gen:
+                return
+            rows = []
+            for idx, opt in enumerate(self._options):
+                cls = ["picker-row"]
+                if idx == self._index:
+                    cls.append("selected")
+                if opt.active:
+                    cls.append("active")
+                rows.append(
+                    Horizontal(
+                        Label("●" if opt.active else " ", classes="picker-mark"),
+                        Label(opt.label, markup=False, classes="picker-label"),
+                        Label(opt.meta, markup=False, classes="picker-meta"),
+                        id=f"picker-opt-{idx}",
+                        classes=" ".join(cls),
+                    )
+                )
+            await scroll.mount(*rows)
+            self.remove_class("hidden")
+            self._scroll_selected_into_view()
 
     def move(self, delta: int) -> None:
         if not self._options:
@@ -289,6 +309,7 @@ class OptionPicker(Vertical):
             row.scroll_visible(animate=False)
 
     def hide(self) -> None:
+        self._render_gen += 1
         self._options = []
         self._index = 0
         self.add_class("hidden")
@@ -358,6 +379,8 @@ class MentionMenu(Vertical):
         super().__init__(id=id, classes=classes)
         self._items: list[MentionItem] = []
         self._index = 0
+        self._render_lock = asyncio.Lock()
+        self._render_gen = 0
 
     @property
     def is_open(self) -> bool:
@@ -372,24 +395,31 @@ class MentionMenu(Vertical):
         return self._items[self._index]
 
     async def set_items(self, items: list[MentionItem]) -> None:
-        self._items = list(items)
-        self._index = 0
-        scroll = self.query_one(".mention-scroll", VerticalScroll)
-        await scroll.remove_children()
-        if not self._items:
-            self.add_class("hidden")
-            return
-        rows = [
-            Horizontal(
-                Label(item.label, classes="mention-label"),
-                id=f"mention-opt-{idx}",
-                classes="mention-row selected" if idx == 0 else "mention-row",
-            )
-            for idx, item in enumerate(self._items)
-        ]
-        await scroll.mount(*rows)
-        self.remove_class("hidden")
-        self._scroll_selected_into_view()
+        self._render_gen += 1
+        gen = self._render_gen
+        async with self._render_lock:
+            if gen != self._render_gen:
+                return
+            self._items = list(items)
+            self._index = 0
+            scroll = self.query_one(".mention-scroll", VerticalScroll)
+            await scroll.remove_children()
+            if gen != self._render_gen:
+                return
+            if not self._items:
+                self.add_class("hidden")
+                return
+            rows = [
+                Horizontal(
+                    Label(item.label, markup=False, classes="mention-label"),
+                    id=f"mention-opt-{idx}",
+                    classes="mention-row selected" if idx == 0 else "mention-row",
+                )
+                for idx, item in enumerate(self._items)
+            ]
+            await scroll.mount(*rows)
+            self.remove_class("hidden")
+            self._scroll_selected_into_view()
 
     def move(self, delta: int) -> None:
         if not self._items:
@@ -405,6 +435,7 @@ class MentionMenu(Vertical):
             row.scroll_visible(animate=False)
 
     def hide(self) -> None:
+        self._render_gen += 1
         self._items = []
         self._index = 0
         self.add_class("hidden")

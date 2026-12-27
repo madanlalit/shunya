@@ -220,15 +220,19 @@ def serialize_messages(messages: list[dict[str, Any]]) -> str:
     return "<conversation>\n" + "\n\n".join(lines) + "\n</conversation>"
 
 
+COMPACTION_PREFIX = (
+    "The conversation history before this point was compacted into the "
+    "following summary:\n\n"
+    "<summary>\n"
+)
+COMPACTION_SUFFIX = "\n</summary>"
+
+
 def format_compaction_message(summary: str) -> dict[str, Any]:
     """Wrap a compaction summary as a user message matching pi's <summary> tag."""
     return {
         "role": "user",
-        "content": (
-            "The conversation history before this point was compacted into the "
-            "following summary:\n\n"
-            f"<summary>\n{summary.strip()}\n</summary>"
-        ),
+        "content": f"{COMPACTION_PREFIX}{summary.strip()}{COMPACTION_SUFFIX}",
     }
 
 
@@ -239,11 +243,9 @@ def extract_compaction_summary(msg: dict[str, Any]) -> str | None:
     content = msg.get("content")
     if not isinstance(content, str):
         return None
-    start = content.find("<summary>\n")
-    end = content.rfind("\n</summary>")
-    if start == -1 or end == -1 or end <= start:
+    if not content.startswith(COMPACTION_PREFIX) or not content.endswith(COMPACTION_SUFFIX):
         return None
-    return content[start + len("<summary>\n") : end].strip()
+    return content[len(COMPACTION_PREFIX) : -len(COMPACTION_SUFFIX)].strip()
 
 
 async def summarize_messages(

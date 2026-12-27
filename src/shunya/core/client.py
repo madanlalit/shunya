@@ -260,7 +260,6 @@ class LLMClient:
         resp: httpx2.Response,
         on_delta: Callable[[str], None] | None = None,
         on_reasoning: Callable[[str], None] | None = None,
-        on_retry: Callable[[int, int, float, str], None] | None = None,
     ) -> ModelResponse:
         chunks: list[str] = []
         reasoning_chunks: list[str] = []
@@ -324,8 +323,8 @@ class LLMClient:
                         idx, {"id": "", "name": "", "arguments": ""}
                     )
                     tc_id = tc_delta.get("id")
-                    if isinstance(tc_id, str) and tc_id:
-                        buf["id"] += tc_id
+                    if isinstance(tc_id, str) and tc_id and not buf["id"]:
+                        buf["id"] = tc_id
                     fn = tc_delta.get("function")
                     if isinstance(fn, dict):
                         fn_name = fn.get("name")

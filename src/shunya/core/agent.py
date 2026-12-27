@@ -380,6 +380,7 @@ class AgentSession:
                 on_event(CompactionFinished(result))
 
         turn_start = len(self.messages)
+        prev_last_usage = self.last_usage
         turn_usage = TokenUsage()
         turn_tool_meta: list[ToolReplayMeta] = []
         turn_reasoning: dict[int, str] = {}
@@ -456,6 +457,7 @@ class AgentSession:
         except BaseException:
             # Keep conversation history free of dangling assistant.tool_calls.
             del self.messages[turn_start:]
+            self.last_usage = prev_last_usage
             raise
 
     async def _execute_tool_call(

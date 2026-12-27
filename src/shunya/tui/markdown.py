@@ -131,7 +131,7 @@ class ShunyaCodeBlock(MarkdownFence):
 
     def compose(self) -> ComposeResult:
         with Horizontal(classes="code-header"):
-            yield Label(self._header_label(), classes="code-lang")
+            yield Label(self._header_label(), markup=False, classes="code-lang")
             yield _CodeCopyButton(lambda: self.code)
         with Horizontal(classes="code-scroll"):
             yield Label(self._highlighted_code, id="code-content", expand=True)

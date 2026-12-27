@@ -207,7 +207,7 @@ def _kitty_placeholder(image_id: int, cols: int, rows: int) -> Content:
         )
         for r in range(rows)
     ]
-    return Content.from_markup("") if not lines else Content.assemble(("\n".join(lines), fg))
+    return Content.assemble(("\n".join(lines), fg))
 
 
 class ShunyaLogo(Vertical):
@@ -303,7 +303,7 @@ class ShunyaLogo(Vertical):
             raise ValueError(f"Unknown logo mode: {mode!r}")
         self._mode = mode
         self._phase = 0.0
-        if self.is_mounted:
+        if self.is_mounted and not self.has_class("hidden"):
             self._render_frame()
 
     def compose(self) -> ComposeResult:

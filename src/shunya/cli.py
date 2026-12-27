@@ -29,6 +29,7 @@ from shunya.core.agent import (
 from shunya.core.client import APIError, LLMClient
 from shunya.config import (
     ConfigError,
+    DEFAULT_CONTEXT_WINDOW,
     DEFAULT_REASONING_EFFORT_CHOICES,
     LLMConfig,
     delete_config_key,
@@ -44,6 +45,7 @@ from shunya.core.models import (
     load_model_catalog,
     resolve_reasoning_effort,
     save_model_cache,
+    touch_model_cache,
 )
 from shunya.core.permissions import ApprovalDecision, ApprovalRequest, PermissionGate
 from shunya.core.sessions import (
@@ -292,9 +294,7 @@ async def run_repl(
                     else:
                         if fetched is None:
                             try:
-                                save_model_cache(
-                                    current.models, etag=new_etag or current.etag
-                                )
+                                touch_model_cache(etag=new_etag or current.etag)
                             except OSError:
                                 pass
                             err_console.print(
@@ -321,9 +321,12 @@ async def run_repl(
                     session.model = new_model
                     catalog = load_model_catalog().models
                     info = next((m for m in catalog if m.id == new_model), None)
-                    if info is not None and info.context_length:
-                        context_window = info.context_length
-                        session.context_window = info.context_length
+                    context_window = (
+                        info.context_length
+                        if info is not None and info.context_length
+                        else DEFAULT_CONTEXT_WINDOW
+                    )
+                    session.context_window = context_window
                     if switched:
                         session.reasoning_effort = None
                         try:
@@ -388,17 +391,27 @@ async def run_repl(
                     err_console.print(f"[red]{escape(str(exc))}[/]")
                     continue
                 if loaded is not None:
+                    resumed_model = loaded.model or session.model
+                    catalog = load_model_catalog().models
+                    info = next((m for m in catalog if m.id == resumed_model), None)
+                    context_window = (
+                        info.context_length
+                        if info is not None and info.context_length
+                        else DEFAULT_CONTEXT_WINDOW
+                    )
                     session = AgentSession.from_loaded(
                         loaded,
                         client=session.client,
-                        model=loaded.model or session.model,
+                        model=resumed_model,
                         cwd=session.cwd,
                         tools_enabled=session.tools_enabled,
                         permissions=session.permissions,
                         max_turns=session.max_turns,
                         store=session.store,
                         context_window=context_window,
-                        reasoning_effort=session.reasoning_effort,
+                        reasoning_effort=resolve_reasoning_effort(
+                            info, session.reasoning_effort
+                        ),
                     )
                     count = sum(1 for m in session.messages if m.get("role") != "system")
                     err_console.print(
@@ -587,10 +600,20 @@ async def _amain(args: argparse.Namespace) -> int:
     active_store = None if args.no_session else lookup_store
 
     async with LLMClient(config) as client:
+        catalog = load_model_catalog().models
         if loaded is not None:
-            resumed_model = config.model if args.model is not None else loaded.model
-            catalog = load_model_catalog().models
+            resumed_model = (
+                config.model if args.model is not None else (loaded.model or config.model)
+            )
             info = next((m for m in catalog if m.id == resumed_model), None)
+            if args.model is None and loaded.model and loaded.model != config.model:
+                resolved_window = (
+                    info.context_length
+                    if info is not None and info.context_length
+                    else DEFAULT_CONTEXT_WINDOW
+                )
+            else:
+                resolved_window = config.context_window
             session = AgentSession.from_loaded(
                 loaded,
                 client=client,
@@ -600,12 +623,12 @@ async def _amain(args: argparse.Namespace) -> int:
                 permissions=PermissionGate(mode=perm_mode),
                 max_turns=args.max_turns,
                 store=active_store,
-                context_window=config.context_window,
+                context_window=resolved_window,
                 reasoning_effort=resolve_reasoning_effort(info, config.reasoning_effort),
             )
         else:
-            catalog = load_model_catalog().models
             info = next((m for m in catalog if m.id == config.model), None)
+            resolved_window = config.context_window
             session = AgentSession(
                 client=client,
                 model=config.model,
@@ -614,7 +637,7 @@ async def _amain(args: argparse.Namespace) -> int:
                 permissions=PermissionGate(mode=perm_mode),
                 max_turns=args.max_turns,
                 store=active_store,
-                context_window=config.context_window,
+                context_window=resolved_window,
                 reasoning_effort=resolve_reasoning_effort(info, config.reasoning_effort),
             )
         try:
@@ -632,7 +655,7 @@ async def _amain(args: argparse.Namespace) -> int:
                     session,
                     theme=config.theme,
                     logo=config.logo,
-                    context_window=config.context_window,
+                    context_window=resolved_window,
                     resume_tool_meta=loaded.tool_meta if loaded is not None else None,
                     resume_reasoning=(
                         loaded.reasoning_by_index if loaded is not None else None
@@ -641,7 +664,7 @@ async def _amain(args: argparse.Namespace) -> int:
             return await run_repl(
                 session,
                 resumed_id=loaded.id if loaded is not None else None,
-                context_window=config.context_window,
+                context_window=resolved_window,
             )
         except APIError as exc:
             err_console.print(f"[red]Error: {escape(str(exc))}[/]")

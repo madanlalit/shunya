@@ -95,13 +95,13 @@ class ApprovalBar(Vertical):
     def compose(self) -> ComposeResult:
         with Horizontal(classes="approval-header"):
             yield Label("run bash?", classes="approval-title")
-            yield Label("", classes="approval-cwd")
+            yield Label("", markup=False, classes="approval-cwd")
         with VerticalScroll(classes="approval-cmd-scroll"):
             yield Static("", markup=False, classes="approval-cmd")
         with Horizontal(classes="approval-actions"):
-            yield Static("[y] allow once", id="approve-once", classes="approval-btn primary")
-            yield Static("[a] allow session", id="approve-session", classes="approval-btn")
-            yield Static("[n / esc] deny", id="approve-deny", classes="approval-btn")
+            yield Static("[y] allow once", markup=False, id="approve-once", classes="approval-btn primary")
+            yield Static("[a] allow session", markup=False, id="approve-session", classes="approval-btn")
+            yield Static("[n / esc] deny", markup=False, id="approve-deny", classes="approval-btn")
 
     def show_request(self, req: ApprovalRequest) -> None:
         self.query_one(".approval-cwd", Label).update(str(req.cwd))

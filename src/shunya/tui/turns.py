@@ -71,16 +71,23 @@ class TurnsMixin:
 
     @work(exclusive=True, group="chat")
     async def _run_compact(self, instructions: str | None) -> None:
+        self._compacting = True
+        self._compact_start = time.monotonic()
         self.query_one("#input-panel", Horizontal).add_class("busy")
         prompt_input = self.query_one("#prompt", PromptInput)
         prompt_input.disabled = True
         self._set_input_status(
             Content.assemble(
                 (f"{SPINNER_FRAMES[0]} ", "$primary"), ("compacting", "$text-muted")
-            )
+            ),
+            Content.assemble(("esc stop", "$text-muted")),
         )
         try:
             result = await self.session.compact(instructions)
+        except asyncio.CancelledError:
+            if self.is_running and self.is_mounted:
+                await self._post_notice("compaction cancelled")
+            raise
         except Exception as exc:  # noqa: BLE001 - surface error cleanly in TUI
             await self._post_notice(f"Compaction failed: {exc}")
         else:
@@ -92,12 +99,15 @@ class TurnsMixin:
                     f"{fmt_tokens(result.tokens_before)} → {fmt_tokens(result.tokens_after)}"
                 )
         finally:
+            self._compacting = False
+            self._compact_start = 0.0
             self._worker = None
-            self._set_input_status(None, None)
-            self.query_one("#input-panel", Horizontal).remove_class("busy")
-            prompt_input.disabled = False
-            prompt_input.focus()
-            self._update_context_usage()
+            if self.is_running and self.is_mounted:
+                self._set_input_status(None, None)
+                self.query_one("#input-panel", Horizontal).remove_class("busy")
+                prompt_input.disabled = False
+                prompt_input.focus()
+                self._update_context_usage()
 
     @work(exclusive=True, group="chat")
     async def _run_turn(self, prompt: str) -> None:
@@ -393,6 +403,19 @@ class TurnsMixin:
     def _tick(self) -> None:
         turn = self._turn
         if turn is None:
+            if not self._compacting:
+                return
+            self._spinner_index += 1
+            frame = SPINNER_FRAMES[(self._spinner_index // 3) % len(SPINNER_FRAMES)]
+            elapsed = time.monotonic() - self._compact_start
+            self._set_input_status(
+                Content.assemble((f"{frame} ", "$primary"), ("compacting", "$text-muted")),
+                Content.assemble(
+                    (fmt_elapsed(elapsed), "$text-muted"),
+                    (" · ", "$text-muted"),
+                    ("esc stop", "$text-muted"),
+                ),
+            )
             return
         self._spinner_index += 1
         frame = SPINNER_FRAMES[(self._spinner_index // 3) % len(SPINNER_FRAMES)]

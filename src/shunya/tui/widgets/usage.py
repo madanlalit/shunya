@@ -97,11 +97,11 @@ class UsagePanel(Vertical):
             yield Label("esc close", classes="usage-hint")
         with Horizontal(classes="usage-row"):
             yield Label("model", classes="usage-label")
-            yield Static("", id="usage-model", classes="usage-value")
-            yield Static("", id="usage-model-meta", classes="usage-meta")
+            yield Static("", markup=False, id="usage-model", classes="usage-value")
+            yield Static("", markup=False, id="usage-model-meta", classes="usage-meta")
         with Horizontal(id="usage-session-row", classes="usage-row hidden"):
             yield Label("session", classes="usage-label")
-            yield Static("", id="usage-session", classes="usage-value")
+            yield Static("", markup=False, id="usage-session", classes="usage-value")
         with Horizontal(classes="usage-row"):
             yield Label("context", classes="usage-label")
             yield Static("", id="usage-bar", classes="usage-value")

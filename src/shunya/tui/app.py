@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 from collections import deque
 from contextlib import suppress
@@ -92,6 +93,8 @@ class ShunyaApp(CommandsMixin, TurnsMixin, App[None]):
         super().__init__()
         self.session = session
         self._turn: _Turn | None = None
+        self._compacting = False
+        self._compact_start = 0.0
         self._worker: Worker[None] | None = None
         self._approval_future: asyncio.Future[ApprovalDecision] | None = None
         self._event_queue: deque[AgentEvent] = deque()
@@ -132,7 +135,7 @@ class ShunyaApp(CommandsMixin, TurnsMixin, App[None]):
 
     @property
     def _busy(self) -> bool:
-        return self._turn is not None
+        return self._turn is not None or self._compacting
 
     def get_theme_variable_defaults(self) -> dict[str, str]:
         return dict(THEME_VARIABLE_DEFAULTS)
@@ -724,9 +727,21 @@ def _split_attached_context(text: str) -> tuple[str, list[str]]:
     marker = "\n\n<attached-context>\n"
     if marker not in text or not text.rstrip().endswith("</attached-context>"):
         return text, []
-    head, block = text.split(marker, 1)
+    head, block = text.rsplit(marker, 1)
     labels: list[str] = []
+    fence_len = 0
     for line in block.splitlines():
+        if line.startswith("`"):
+            match = re.match(r"^(`+)", line)
+            ticks = len(match.group(1)) if match else 0
+            if fence_len == 0 and ticks >= 3:
+                fence_len = ticks
+                continue
+            if fence_len and ticks >= fence_len and not line[ticks:].strip():
+                fence_len = 0
+                continue
+        if fence_len:
+            continue
         if line.startswith("### "):
             label = line[4:].strip()
             if " (line" in label:

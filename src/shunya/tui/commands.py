@@ -7,6 +7,7 @@ from textual.containers import VerticalScroll
 
 from shunya.config import (
     ConfigError,
+    DEFAULT_CONTEXT_WINDOW,
     DEFAULT_MODEL,
     DEFAULT_REASONING_EFFORT_CHOICES,
     delete_config_key,
@@ -20,6 +21,7 @@ from shunya.core.models import (
     load_model_catalog,
     resolve_reasoning_effort,
     save_model_cache,
+    touch_model_cache,
 )
 from shunya.core.sessions import SessionError, SessionStore
 from shunya.tui.format import fmt_tokens
@@ -144,9 +146,13 @@ class CommandsMixin:
         switched = model_id != self.session.model
         self.session.model = model_id
         info = self._models.get(model_id)
-        if info is not None and info.context_length:
-            self._context_window = info.context_length
-            self.session.context_window = info.context_length
+        resolved_window = (
+            info.context_length
+            if info is not None and info.context_length
+            else DEFAULT_CONTEXT_WINDOW
+        )
+        self._context_window = resolved_window
+        self.session.context_window = resolved_window
         if switched:
             self.session.reasoning_effort = None
             try:
@@ -256,9 +262,9 @@ class CommandsMixin:
         if fetched is None:
             # 304 Not Modified: keep cached list and bump fetched_at timestamp.
             try:
-                self._models_fetched_at = save_model_cache(
-                    list(self._models.values()), etag=new_etag or self._models_etag
-                )
+                touched = touch_model_cache(etag=new_etag or self._models_etag)
+                if touched is not None:
+                    self._models_fetched_at = touched
             except OSError:
                 pass
             if not silent:
@@ -407,8 +413,11 @@ class CommandsMixin:
 
         resumed_model = loaded.model or self.session.model
         info = self._models.get(resumed_model)
-        if info is not None and info.context_length:
-            self._context_window = info.context_length
+        self._context_window = (
+            info.context_length
+            if info is not None and info.context_length
+            else DEFAULT_CONTEXT_WINDOW
+        )
 
         active_store = self.session.store
         self.session = AgentSession.from_loaded(
@@ -429,9 +438,14 @@ class CommandsMixin:
         self._resume_tool_meta = loaded.tool_meta
         self._resume_reasoning = loaded.reasoning_by_index
         self._mention_index.refresh()
-        await self.query_one("#transcript", VerticalScroll).remove_children()
+        transcript = self.query_one("#transcript", VerticalScroll)
+        await transcript.remove_children()
         self._render_chrome()
-        await self._replay_history()
+        if len(self.session.messages) <= 1:
+            transcript.add_class("hidden")
+            self.query_one("#empty-state", ShunyaLogo).show()
+        else:
+            await self._replay_history()
 
     async def _execute_slash_command(self, name: str, args: list[str]) -> None:
         if name == "new":

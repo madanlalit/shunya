@@ -103,9 +103,10 @@ class ToolCallCard(Vertical):
         with Horizontal(classes="tool-header"):
             yield Label(
                 f"$ {single_line_command(self.command, MAX_HEADER_CMD_LEN)}",
+                markup=False,
                 classes="tool-command",
             )
-            yield Label("", classes="tool-meta")
+            yield Label("", markup=False, classes="tool-meta")
         with VerticalScroll(classes="tool-body"):
             if "\n" in self.command.strip() or len(self.command.strip()) > MAX_HEADER_CMD_LEN:
                 yield Static(f"$ {self.command}", markup=False, classes="tool-full-cmd")

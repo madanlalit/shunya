@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -28,7 +28,6 @@ class ModelInfo:
     status: str = "ga"
     reasoning: dict[str, Any] | None = None
     pricing: dict[str, Any] | None = None
-    extra: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @property
     def supports_reasoning(self) -> bool:
@@ -328,6 +327,38 @@ def is_cache_stale(
         return True
     current = datetime.now(timezone.utc).timestamp() if now is None else now
     return (current - fetched_at) >= ttl_seconds
+
+
+def touch_model_cache(
+    *,
+    etag: str | None = None,
+    cache_path: Path = MODELS_CACHE_PATH,
+) -> float | None:
+    """Update fetched_at (and optional ETag) in the existing cache file without altering models."""
+    existing = _read_models_file(cache_path)
+    if existing is None:
+        return None
+    raw_items, _, existing_etag = existing
+    now_dt = datetime.now(timezone.utc)
+    payload: dict[str, Any] = {
+        "fetched_at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    resolved_etag = etag or existing_etag
+    if resolved_etag:
+        payload["etag"] = resolved_etag
+    payload["models"] = raw_items
+
+    encoded = json.dumps(payload, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=cache_path.parent, prefix=".models.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(encoded)
+        os.replace(tmp_path, cache_path)
+    except OSError:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return now_dt.timestamp()
 
 
 def save_model_cache(

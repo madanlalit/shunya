@@ -124,7 +124,7 @@ def list_workspace_files(cwd: Path, max_files: int = MAX_INDEXED_FILES) -> list[
     root = cwd.resolve()
     try:
         proc = subprocess.run(
-            ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+            ["git", "-c", "core.quotepath=false", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
             cwd=root,
             capture_output=True,
             text=True,
@@ -137,8 +137,8 @@ def list_workspace_files(cwd: Path, max_files: int = MAX_INDEXED_FILES) -> list[
     results: list[str] = []
     if proc is not None and proc.returncode == 0:
         seen: set[str] = set()
-        for raw_line in proc.stdout.splitlines():
-            rel = raw_line.strip()
+        for raw_entry in proc.stdout.split("\0"):
+            rel = raw_entry.strip()
             if not rel or rel in seen:
                 continue
             full = root / rel
@@ -263,14 +263,15 @@ def _slice_attachment(
 
     is_slice = start_line is not None and end_line is not None
     if is_slice:
+        hit_cap = len(raw) > 512_000
         lines = raw[:512_000].decode("utf-8", errors="replace").splitlines()
         if not lines:
-            snippet, s_line, e_line, truncated = "", 1, 1, False
+            snippet, s_line, e_line, truncated = "", 1, 1, hit_cap
         else:
             s_line = max(1, min(start_line, len(lines)))
             e_line = max(s_line, min(end_line, len(lines)))
             encoded = "\n".join(lines[s_line - 1 : e_line]).encode("utf-8")
-            truncated = len(encoded) > budget
+            truncated = len(encoded) > budget or (hit_cap and end_line > len(lines))
             snippet = encoded[:budget].decode("utf-8", errors="replace")
     else:
         truncated = len(raw) > budget
@@ -340,8 +341,10 @@ def expand_mentions(
             if att.start_line is not None and att.end_line is not None
             else ""
         )
-        fence = f"```{att.language}" if att.language else "```"
         body = att.content.rstrip("\n") + ("\n... [truncated]" if att.truncated else "")
-        blocks.extend((f"### {att.label}{loc}", f"{fence}\n{body}\n```"))
+        longest_fence = max((len(m.group(0)) for m in re.finditer(r"`+", body)), default=0)
+        ticks = "`" * max(3, longest_fence + 1)
+        fence = f"{ticks}{att.language}" if att.language else ticks
+        blocks.extend((f"### {att.label}{loc}", f"{fence}\n{body}\n{ticks}"))
     blocks.append("</attached-context>")
     return ExpandedPrompt(prompt, f"{prompt}\n\n" + "\n\n".join(blocks), tuple(attachments))
