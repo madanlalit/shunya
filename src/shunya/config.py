@@ -93,13 +93,31 @@ def _require_positive_int(
     return val
 
 
-def save_config_value(
-    key: str,
-    value: str,
+def atomic_write_text(
+    path: Path,
+    content: str,
     *,
-    config_path: Path = CONFIG_PATH,
+    prefix: str = ".tmp.",
 ) -> None:
-    """Persist a top-level string key in config_path while preserving other content."""
+    """Atomically write UTF-8 text to path via temp file and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=prefix, suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.replace(tmp_path, path)
+    except OSError:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _split_top_level_toml(
+    config_path: Path,
+    *,
+    key: str,
+    missing_ok: bool,
+) -> tuple[list[str], list[str]] | None:
     if not re.fullmatch(r"[A-Za-z0-9_-]+", key):
         raise ConfigError(f"Invalid config key: {key!r}.")
 
@@ -109,18 +127,42 @@ def save_config_value(
             existing = config_path.read_text(encoding="utf-8")
         except OSError as exc:
             raise ConfigError(f"Failed to read {config_path}: {exc}") from exc
+    elif missing_ok:
+        return None
 
-    assignment = f"{key} = {json.dumps(value)}"
-    key_pattern = re.compile(rf"^\s*{re.escape(key)}\s*=")
     table_pattern = re.compile(r"^\s*\[")
-
     lines = existing.splitlines(keepends=True)
     split_idx = next(
         (idx for idx, line in enumerate(lines) if table_pattern.match(line)),
         len(lines),
     )
-    top_lines = lines[:split_idx]
-    rest_lines = lines[split_idx:]
+    return lines[:split_idx], lines[split_idx:]
+
+
+def _write_validated_toml(config_path: Path, updated: str) -> None:
+    try:
+        tomllib.loads(updated)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"Refusing to write invalid TOML to {config_path}: {exc}") from exc
+    try:
+        atomic_write_text(config_path, updated, prefix=".config.")
+    except OSError as exc:
+        raise ConfigError(f"Failed to write {config_path}: {exc}") from exc
+
+
+def save_config_value(
+    key: str,
+    value: str,
+    *,
+    config_path: Path = CONFIG_PATH,
+) -> None:
+    """Persist a top-level string key in config_path while preserving other content."""
+    parts = _split_top_level_toml(config_path, key=key, missing_ok=False)
+    assert parts is not None
+    top_lines, rest_lines = parts
+
+    assignment = f"{key} = {json.dumps(value)}"
+    key_pattern = re.compile(rf"^\s*{re.escape(key)}\s*=")
 
     replaced = False
     for idx, line in enumerate(top_lines):
@@ -138,22 +180,7 @@ def save_config_value(
         else:
             top_lines.append(f"{assignment}\n")
 
-    updated = "".join(top_lines) + "".join(rest_lines)
-    try:
-        tomllib.loads(updated)
-    except tomllib.TOMLDecodeError as exc:
-        raise ConfigError(f"Refusing to write invalid TOML to {config_path}: {exc}") from exc
-
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=config_path.parent, prefix=".config.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(updated)
-        os.replace(tmp_path, config_path)
-    except OSError as exc:
-        tmp_path.unlink(missing_ok=True)
-        raise ConfigError(f"Failed to write {config_path}: {exc}") from exc
+    _write_validated_toml(config_path, "".join(top_lines) + "".join(rest_lines))
 
 
 def delete_config_key(
@@ -162,40 +189,16 @@ def delete_config_key(
     config_path: Path = CONFIG_PATH,
 ) -> None:
     """Remove a top-level key from config_path if present, preserving other content."""
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", key):
-        raise ConfigError(f"Invalid config key: {key!r}.")
-    if not config_path.is_file():
+    parts = _split_top_level_toml(config_path, key=key, missing_ok=True)
+    if parts is None:
         return
-    try:
-        existing = config_path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise ConfigError(f"Failed to read {config_path}: {exc}") from exc
+    top_lines, rest_lines = parts
 
     key_pattern = re.compile(rf"^\s*{re.escape(key)}\s*=")
-    table_pattern = re.compile(r"^\s*\[")
-    lines = existing.splitlines(keepends=True)
-    split_idx = next(
-        (idx for idx, line in enumerate(lines) if table_pattern.match(line)),
-        len(lines),
-    )
-    top_lines = [line for line in lines[:split_idx] if not key_pattern.match(line)]
-    if len(top_lines) == split_idx:
+    filtered = [line for line in top_lines if not key_pattern.match(line)]
+    if len(filtered) == len(top_lines):
         return
-    updated = "".join(top_lines) + "".join(lines[split_idx:])
-    try:
-        tomllib.loads(updated)
-    except tomllib.TOMLDecodeError as exc:
-        raise ConfigError(f"Refusing to write invalid TOML to {config_path}: {exc}") from exc
-
-    fd, tmp_name = tempfile.mkstemp(dir=config_path.parent, prefix=".config.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(updated)
-        os.replace(tmp_path, config_path)
-    except OSError as exc:
-        tmp_path.unlink(missing_ok=True)
-        raise ConfigError(f"Failed to write {config_path}: {exc}") from exc
+    _write_validated_toml(config_path, "".join(filtered) + "".join(rest_lines))
 
 
 @dataclass(frozen=True)

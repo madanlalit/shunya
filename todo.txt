@@ -1,0 +1,16 @@
+# shunya todo (bash-only harness)
+
+## P0 - Before daily use
+[ ] Save oversized bash output to a temp file and include its path in the truncation notice instead of dropping the middle.
+[ ] Improve PermissionGate for bash-only mode (e.g. allow read-only commands or patterns without prompting while gating destructive ones).
+[ ] Persist each completed tool step during ask() so Esc/Ctrl+C keeps finished steps and only rolls back an incomplete step.
+[ ] Handle finish_reason == "length" explicitly in AgentSession.ask() instead of failing on truncated tool JSON or accepting half-finished replies.
+[ ] Add steering and follow-up message queues while busy (inject steering after the current step, run follow-ups after the turn, return queued messages to the editor on abort).
+[ ] Optimize KV / prompt caching (keep system prompt and message prefix stable/cache-friendly, support prompt cache headers if needed) and track cached_input tokens in TokenUsage with cost/savings in /usage.
+
+## P1 - Next upgrades
+[ ] Add !cmd direct shell escape in the prompt to run commands locally and optionally attach output to context.
+[ ] Load global ~/.shunya/AGENTS.md and walk parent directories for nested AGENTS.md files.
+[ ] Add --json headless output mode streaming AgentEvent records as JSONL.
+[ ] Add tree-structured sessions (id / parent_id) for branching, rewind, and fork.
+[ ] Add project trust check before loading repo-local configs, prompt templates, or skills.

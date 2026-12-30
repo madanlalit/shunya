@@ -241,15 +241,17 @@ async def run_bash(
             exit_code=proc.returncode,
         )
     except asyncio.CancelledError:
-        await asyncio.shield(_terminate_process(proc))
-        for task in (stdout_task, stderr_task, wait_task):
-            task.cancel()
-        with suppress(BaseException):
-            await asyncio.shield(
-                asyncio.gather(
-                    stdout_task, stderr_task, wait_task, return_exceptions=True
+        try:
+            await asyncio.shield(_terminate_process(proc))
+        finally:
+            for task in (stdout_task, stderr_task, wait_task):
+                task.cancel()
+            with suppress(BaseException):
+                await asyncio.shield(
+                    asyncio.gather(
+                        stdout_task, stderr_task, wait_task, return_exceptions=True
+                    )
                 )
-            )
         raise
 
     code = proc.returncode if proc.returncode is not None else 0

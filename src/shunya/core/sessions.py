@@ -264,52 +264,53 @@ class SessionStore:
 
     def _read_summary(self, path: Path) -> SessionSummary | None:
         try:
-            lines = path.read_text(encoding="utf-8").splitlines()
+            with path.open("r", encoding="utf-8") as fh:
+                first_line = fh.readline()
+                if not first_line:
+                    return None
+                try:
+                    header = json.loads(first_line)
+                except json.JSONDecodeError:
+                    return None
+                if not isinstance(header, dict) or header.get("type") != "session":
+                    return None
+
+                session_id = str(header.get("id") or path.stem)
+                created_at = str(header.get("created_at") or "")
+                updated_at = created_at
+                cwd = str(header.get("cwd") or "")
+                model = str(header.get("model") or "")
+                title = ""
+                message_count = 0
+                total_tokens = 0
+
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    ts = rec.get("ts")
+                    if ts:
+                        updated_at = str(ts)
+                    rtype = rec.get("type")
+                    if rtype == "message":
+                        msg = rec.get("message")
+                        if not isinstance(msg, dict):
+                            continue
+                        message_count += 1
+                        if not title and msg.get("role") == "user":
+                            content = msg.get("content")
+                            if isinstance(content, str) and content.strip():
+                                title = _short_title(content)
+                    elif rtype == "usage":
+                        usage = _usage_from_dict(rec.get("usage"))
+                        total_tokens = usage.total_tokens
         except OSError:
             return None
-        if not lines:
-            return None
-
-        try:
-            header = json.loads(lines[0])
-        except json.JSONDecodeError:
-            return None
-        if not isinstance(header, dict) or header.get("type") != "session":
-            return None
-
-        session_id = str(header.get("id") or path.stem)
-        created_at = str(header.get("created_at") or "")
-        updated_at = created_at
-        cwd = str(header.get("cwd") or "")
-        model = str(header.get("model") or "")
-        title = ""
-        message_count = 0
-        total_tokens = 0
-
-        for line in lines[1:]:
-            if not line.strip():
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(rec, dict):
-                continue
-            if rec.get("ts"):
-                updated_at = str(rec["ts"])
-            rtype = rec.get("type")
-            if rtype == "message":
-                msg = rec.get("message")
-                if not isinstance(msg, dict):
-                    continue
-                message_count += 1
-                if not title and msg.get("role") == "user":
-                    content = msg.get("content")
-                    if isinstance(content, str) and content.strip():
-                        title = _short_title(content)
-            elif rtype == "usage":
-                usage = _usage_from_dict(rec.get("usage"))
-                total_tokens = usage.total_tokens
 
         if not title:
             title = "(empty)"

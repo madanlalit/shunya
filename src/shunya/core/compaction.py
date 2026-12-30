@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -255,6 +256,7 @@ async def summarize_messages(
     *,
     previous_summary: str | None = None,
     custom_instructions: str | None = None,
+    on_retry: Callable[[int, int, float, str], None] | None = None,
 ) -> tuple[str, TokenUsage]:
     """Generate a standalone, tool-free structured summary of older messages."""
     serialized = serialize_messages(messages)
@@ -273,6 +275,7 @@ async def summarize_messages(
             {"role": "user", "content": "\n\n".join(parts)},
         ],
         model=model,
+        on_retry=on_retry,
     )
     summary = reply.content.strip()
     if not summary:

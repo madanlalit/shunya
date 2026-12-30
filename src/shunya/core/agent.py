@@ -281,6 +281,7 @@ class AgentSession:
         *,
         manual: bool = True,
         keep_recent_tokens: int | None = None,
+        on_event: Callable[[AgentEvent], None] | None = None,
     ) -> CompactionResult | None:
         """Summarize older messages into a compaction checkpoint, keeping recent ones."""
         if len(self.messages) <= 2:
@@ -319,6 +320,15 @@ class AgentSession:
             to_summarize,
             previous_summary=prev_summary,
             custom_instructions=custom_instructions,
+            on_retry=(
+                (
+                    lambda attempt, max_retries, delay_s, reason: on_event(
+                        RequestRetrying(attempt, max_retries, delay_s, reason)
+                    )
+                )
+                if on_event is not None
+                else None
+            ),
         )
 
         summary_msg = format_compaction_message(summary)
@@ -371,7 +381,7 @@ class AgentSession:
             if on_event is not None:
                 on_event(CompactionStarted())
             try:
-                result = await self.compact(manual=False)
+                result = await self.compact(manual=False, on_event=on_event)
             except Exception as exc:  # noqa: BLE001 - auto-compact failure shouldn't block turn
                 result = None
                 if on_event is not None:

@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from shunya.config import MODELS_CACHE_PATH, USER_MODELS_PATH
+from shunya.config import MODELS_CACHE_PATH, USER_MODELS_PATH, atomic_write_text
 
 BUNDLED_MODELS_PATH = Path(__file__).resolve().parents[1] / "models.json"
 DEFAULT_MODELS_TTL_SECONDS = 24 * 60 * 60
@@ -349,15 +347,7 @@ def touch_model_cache(
     payload["models"] = raw_items
 
     encoded = json.dumps(payload, indent=2) + "\n"
-    fd, tmp_name = tempfile.mkstemp(dir=cache_path.parent, prefix=".models.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(encoded)
-        os.replace(tmp_path, cache_path)
-    except OSError:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    atomic_write_text(cache_path, encoded, prefix=".models.")
     return now_dt.timestamp()
 
 
@@ -377,16 +367,7 @@ def save_model_cache(
     payload["models"] = [m.to_dict() for m in models]
 
     encoded = json.dumps(payload, indent=2) + "\n"
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=cache_path.parent, prefix=".models.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(encoded)
-        os.replace(tmp_path, cache_path)
-    except OSError:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    atomic_write_text(cache_path, encoded, prefix=".models.")
     return now_dt.timestamp()
 
 

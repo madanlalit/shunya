@@ -4,12 +4,29 @@ from __future__ import annotations
 
 import shlex
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
+from shunya.config import (
+    ConfigError,
+    DEFAULT_CONTEXT_WINDOW,
+    DEFAULT_REASONING_EFFORT_CHOICES,
+    delete_config_key,
+    save_config_value,
+)
+from shunya.core.models import (
+    ModelCatalog,
+    ModelInfo,
+    load_model_catalog,
+    lookup_context_window,
+    resolve_reasoning_effort,
+    save_model_cache,
+    touch_model_cache,
+)
 from shunya.core.permissions import PermissionMode
 
 if TYPE_CHECKING:
     from shunya.core.agent import AgentSession
+    from shunya.core.sessions import LoadedSession
 
 
 @dataclass(frozen=True)
@@ -146,3 +163,182 @@ def format_usage(session: AgentSession, context_window: int) -> str:
     if session.store is not None and session.store.session_id:
         lines.append(f"Session ID:   {session.store.session_id}")
     return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class ModelSwitchResult:
+    """Outcome of switching the active model on a session."""
+
+    context_window: int
+    switched: bool
+    warning: str | None = None
+
+
+@dataclass(frozen=True)
+class ModelRefreshResult:
+    """Outcome of refreshing the model catalog from /models."""
+
+    status: Literal["unchanged", "empty", "updated"]
+    catalog: ModelCatalog | None = None
+    touched_at: float | None = None
+    warning: str | None = None
+
+
+@dataclass(frozen=True)
+class ThinkingUpdateResult:
+    """Outcome of applying a /thinking effort change."""
+
+    status: Literal["default", "set", "unsupported", "invalid"]
+    level: str | None = None
+    display_name: str = ""
+    allowed: tuple[str, ...] = ()
+    warning: str | None = None
+
+
+def _models_by_id(
+    models: list[ModelInfo] | dict[str, ModelInfo] | None,
+) -> dict[str, ModelInfo]:
+    if models is None:
+        return {m.id: m for m in load_model_catalog().models}
+    if isinstance(models, dict):
+        return models
+    return {m.id: m for m in models}
+
+
+def resolve_context_window(
+    model_id: str,
+    models: list[ModelInfo] | dict[str, ModelInfo] | None = None,
+) -> int:
+    """Return the configured context window for model_id, falling back to default."""
+    return lookup_context_window(model_id, models) or DEFAULT_CONTEXT_WINDOW
+
+
+def allowed_thinking_choices(
+    model_id: str,
+    models: list[ModelInfo] | dict[str, ModelInfo] | None = None,
+) -> tuple[str, ...]:
+    """Return selectable reasoning_effort values for model_id."""
+    info = _models_by_id(models).get(model_id)
+    if info is None:
+        return DEFAULT_REASONING_EFFORT_CHOICES
+    if not info.supports_reasoning:
+        return ()
+    return info.reasoning_efforts
+
+
+def switch_model(
+    session: AgentSession,
+    new_model: str,
+    models: list[ModelInfo] | dict[str, ModelInfo] | None = None,
+) -> ModelSwitchResult:
+    """Update session.model and context window, resetting reasoning effort on switch."""
+    switched = new_model != session.model
+    session.model = new_model
+    context_window = resolve_context_window(new_model, models)
+    session.context_window = context_window
+    warning: str | None = None
+    if switched:
+        session.reasoning_effort = None
+        try:
+            delete_config_key("reasoning_effort")
+        except ConfigError as exc:
+            warning = str(exc)
+    return ModelSwitchResult(
+        context_window=context_window,
+        switched=switched,
+        warning=warning,
+    )
+
+
+async def refresh_model_catalog(
+    session: AgentSession,
+    *,
+    etag: str | None = None,
+) -> ModelRefreshResult:
+    """Fetch /models with ETag support, persist cache, and sync session context window."""
+    fetched, new_etag = await session.client.list_models(etag=etag)
+    if fetched is None:
+        touched_at: float | None = None
+        try:
+            touched_at = touch_model_cache(etag=new_etag or etag)
+        except OSError:
+            pass
+        return ModelRefreshResult(status="unchanged", touched_at=touched_at)
+
+    if not fetched:
+        return ModelRefreshResult(status="empty")
+
+    warning: str | None = None
+    try:
+        save_model_cache(fetched, etag=new_etag)
+    except OSError as exc:
+        warning = str(exc)
+
+    catalog = load_model_catalog()
+    info = _models_by_id(catalog.models).get(session.model)
+    if info is not None and info.context_length:
+        session.context_window = info.context_length
+    return ModelRefreshResult(status="updated", catalog=catalog, warning=warning)
+
+
+def apply_thinking_level(
+    session: AgentSession,
+    raw_level: str,
+    models: list[ModelInfo] | dict[str, ModelInfo] | None = None,
+) -> ThinkingUpdateResult:
+    """Validate and persist a /thinking effort selection on session."""
+    level = raw_level.strip().lower()
+    if level == "default":
+        session.reasoning_effort = None
+        warning: str | None = None
+        try:
+            delete_config_key("reasoning_effort")
+        except ConfigError as exc:
+            warning = str(exc)
+        return ThinkingUpdateResult(status="default", warning=warning)
+
+    table = _models_by_id(models)
+    info = table.get(session.model)
+    allowed = allowed_thinking_choices(session.model, table)
+    if not allowed:
+        display_name = (
+            info.display_name if info is not None and info.display_name else session.model
+        )
+        return ThinkingUpdateResult(status="unsupported", display_name=display_name)
+    if level not in allowed:
+        return ThinkingUpdateResult(status="invalid", level=level, allowed=allowed)
+
+    session.reasoning_effort = level
+    warning = None
+    try:
+        save_config_value("reasoning_effort", level)
+    except ConfigError as exc:
+        warning = str(exc)
+    return ThinkingUpdateResult(status="set", level=level, warning=warning)
+
+
+def resume_loaded_session(
+    loaded: LoadedSession,
+    session: AgentSession,
+    models: list[ModelInfo] | dict[str, ModelInfo] | None = None,
+) -> tuple[AgentSession, int]:
+    """Rebuild an AgentSession from loaded using current runtime settings."""
+    from shunya.core.agent import AgentSession as AgentSessionCls
+
+    table = _models_by_id(models)
+    resumed_model = loaded.model or session.model
+    info = table.get(resumed_model)
+    context_window = resolve_context_window(resumed_model, table)
+    resumed = AgentSessionCls.from_loaded(
+        loaded,
+        client=session.client,
+        model=resumed_model,
+        cwd=session.cwd,
+        tools_enabled=session.tools_enabled,
+        permissions=session.permissions,
+        max_turns=session.max_turns,
+        store=session.store,
+        context_window=context_window,
+        reasoning_effort=resolve_reasoning_effort(info, session.reasoning_effort),
+    )
+    return resumed, context_window

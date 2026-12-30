@@ -20,3 +20,20 @@ shunya = "shunya.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/shunya"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.12"
+mypy_path = "src"
+packages = ["shunya"]
+check_untyped_defs = true
+warn_unused_ignores = true
+ignore_missing_imports = true

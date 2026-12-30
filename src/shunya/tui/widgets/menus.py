@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 
@@ -11,10 +12,12 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.css.query import NoMatches
 from textual.message import Message
+from textual.widget import Widget
 from textual.widgets import Label
 
 from shunya.core.commands import CommandSpec
 from shunya.core.mentions import MentionItem
+
 
 @dataclass(frozen=True)
 class PickerOption:
@@ -26,8 +29,101 @@ class PickerOption:
     active: bool = False
 
 
-class SlashMenu(Vertical):
+class _SelectableMenu[T](Vertical):
+    """Shared async-safe keyboard/mouse list mechanics for popup menus and pickers."""
+
+    _row_class: str = ""
+    _row_id_prefix: str = ""
+    _require_items_for_open: bool = True
+    _scroll_rows: bool = False
+
+    def __init__(self, *, id: str | None = None, classes: str | None = None) -> None:
+        super().__init__(id=id, classes=classes)
+        self._items: list[T] = []
+        self._index = 0
+        self._render_lock = asyncio.Lock()
+        self._render_gen = 0
+
+    @property
+    def is_open(self) -> bool:
+        if self.has_class("hidden"):
+            return False
+        return bool(self._items) if self._require_items_for_open else True
+
+    def selected(self) -> T | None:
+        if not self._items:
+            return None
+        return self._items[self._index]
+
+    async def _replace_items(
+        self,
+        container: Vertical | VerticalScroll,
+        items: list[T],
+        build_row: Callable[[int, T, int], Widget],
+        *,
+        initial_index: int = 0,
+        hide_when_empty: bool = True,
+        before_mount: Callable[[], None] | None = None,
+    ) -> None:
+        self._render_gen += 1
+        gen = self._render_gen
+        async with self._render_lock:
+            if gen != self._render_gen:
+                return
+            self._items = list(items)
+            self._index = initial_index
+            if before_mount is not None:
+                before_mount()
+            await container.remove_children()
+            if gen != self._render_gen:
+                return
+            if hide_when_empty and not self._items:
+                self.add_class("hidden")
+                return
+            rows = [
+                build_row(idx, item, self._index)
+                for idx, item in enumerate(self._items)
+            ]
+            await container.mount(*rows)
+            self.remove_class("hidden")
+            if self._scroll_rows:
+                self._scroll_selected_into_view()
+
+    def move(self, delta: int) -> None:
+        if not self._items:
+            return
+        self._index = (self._index + delta) % len(self._items)
+        for idx, row in enumerate(self.query(f".{self._row_class}")):
+            row.set_class(idx == self._index, "selected")
+        if self._scroll_rows:
+            self._scroll_selected_into_view()
+
+    def _scroll_selected_into_view(self) -> None:
+        with suppress(NoMatches):
+            row = self.query_one(f"#{self._row_id_prefix}{self._index}", Horizontal)
+            row.scroll_visible(animate=False)
+
+    def hide(self) -> None:
+        self._render_gen += 1
+        self._items = []
+        self._index = 0
+        self.add_class("hidden")
+
+    def _clicked_item(self, event: events.Click) -> T | None:
+        for node in event.widget.ancestors_with_self:
+            if node.id and node.id.startswith(self._row_id_prefix):
+                with suppress(ValueError, IndexError):
+                    idx = int(node.id.removeprefix(self._row_id_prefix))
+                    return self._items[idx]
+                return None
+        return None
+
+
+class SlashMenu(_SelectableMenu[CommandSpec]):
     """Compact autocomplete popup shown above the prompt for '/' commands."""
+
+    _row_class = "slash-row"
+    _row_id_prefix = "slash-opt-"
 
     class Picked(Message):
         """Posted when the user clicks a slash command row."""
@@ -74,77 +170,34 @@ class SlashMenu(Vertical):
     }
     """
 
-    def __init__(self, *, id: str | None = None, classes: str | None = None) -> None:
-        super().__init__(id=id, classes=classes)
-        self._items: list[CommandSpec] = []
-        self._index = 0
-        self._render_lock = asyncio.Lock()
-        self._render_gen = 0
-
-    @property
-    def is_open(self) -> bool:
-        return not self.has_class("hidden") and bool(self._items)
-
-    def selected(self) -> CommandSpec | None:
-        if not self._items:
-            return None
-        return self._items[self._index]
-
     async def set_items(self, items: list[CommandSpec]) -> None:
-        self._render_gen += 1
-        gen = self._render_gen
-        async with self._render_lock:
-            if gen != self._render_gen:
-                return
-            self._items = list(items)
-            self._index = 0
-            await self.remove_children()
-            if gen != self._render_gen:
-                return
-            if not self._items:
-                self.add_class("hidden")
-                return
-            rows = []
-            for idx, spec in enumerate(self._items):
-                label = f"/{spec.name}"
-                if spec.usage:
-                    label += f" {spec.usage}"
-                row = Horizontal(
-                    Label(label, markup=False, classes="slash-name"),
-                    Label(spec.description, markup=False, classes="slash-desc"),
-                    id=f"slash-opt-{idx}",
-                    classes="slash-row selected" if idx == 0 else "slash-row",
-                )
-                rows.append(row)
-            await self.mount(*rows)
-            self.remove_class("hidden")
+        def build_row(idx: int, spec: CommandSpec, selected_idx: int) -> Widget:
+            label = f"/{spec.name}"
+            if spec.usage:
+                label += f" {spec.usage}"
+            return Horizontal(
+                Label(label, markup=False, classes="slash-name"),
+                Label(spec.description, markup=False, classes="slash-desc"),
+                id=f"{self._row_id_prefix}{idx}",
+                classes="slash-row selected" if idx == selected_idx else "slash-row",
+            )
 
-    def move(self, delta: int) -> None:
-        if not self._items:
-            return
-        self._index = (self._index + delta) % len(self._items)
-        for idx, row in enumerate(self.query(".slash-row")):
-            row.set_class(idx == self._index, "selected")
-
-    def hide(self) -> None:
-        self._render_gen += 1
-        self._items = []
-        self._index = 0
-        self.add_class("hidden")
+        await self._replace_items(self, items, build_row)
 
     def on_click(self, event: events.Click) -> None:
-        for node in event.widget.ancestors_with_self:
-            if node.id and node.id.startswith("slash-opt-"):
-                with suppress(ValueError, IndexError):
-                    idx = int(node.id.removeprefix("slash-opt-"))
-                    spec = self._items[idx]
-                    event.stop()
-                    self.post_message(self.Picked(spec))
-                return
+        spec = self._clicked_item(event)
+        if spec is not None:
+            event.stop()
+            self.post_message(self.Picked(spec))
 
 
-class OptionPicker(Vertical):
+class OptionPicker(_SelectableMenu[PickerOption]):
     """Inline selectable list docked above the prompt (for /settings and /resume)."""
+
+    _row_class = "picker-row"
+    _row_id_prefix = "picker-opt-"
+    _require_items_for_open = False
+    _scroll_rows = True
 
     class Selected(Message):
         """Posted when the user clicks an option row."""
@@ -229,27 +282,11 @@ class OptionPicker(Vertical):
     }
     """
 
-    def __init__(self, *, id: str | None = None, classes: str | None = None) -> None:
-        super().__init__(id=id, classes=classes)
-        self._options: list[PickerOption] = []
-        self._index = 0
-        self._render_lock = asyncio.Lock()
-        self._render_gen = 0
-
-    @property
-    def is_open(self) -> bool:
-        return not self.has_class("hidden")
-
     def compose(self) -> ComposeResult:
         with Horizontal(classes="picker-header"):
             yield Label("", markup=False, classes="picker-title")
             yield Label("", markup=False, classes="picker-hint")
         yield VerticalScroll(classes="picker-scroll")
-
-    def selected(self) -> PickerOption | None:
-        if not self._options:
-            return None
-        return self._options[self._index]
 
     async def show_options(
         self,
@@ -258,75 +295,53 @@ class OptionPicker(Vertical):
         *,
         hint: str = "↑/↓ move · enter select · esc close",
     ) -> None:
-        self._render_gen += 1
-        gen = self._render_gen
-        async with self._render_lock:
-            if gen != self._render_gen:
-                return
-            self._options = list(options)
-            # Focus the currently active item when available.
-            self._index = next(
-                (i for i, opt in enumerate(self._options) if opt.active),
-                0,
-            )
+        # Focus the currently active item when available.
+        initial_index = next(
+            (i for i, opt in enumerate(options) if opt.active),
+            0,
+        )
+
+        def update_header() -> None:
             self.query_one(".picker-title", Label).update(title)
             self.query_one(".picker-hint", Label).update(hint)
-            scroll = self.query_one(".picker-scroll", VerticalScroll)
-            await scroll.remove_children()
-            if gen != self._render_gen:
-                return
-            rows = []
-            for idx, opt in enumerate(self._options):
-                cls = ["picker-row"]
-                if idx == self._index:
-                    cls.append("selected")
-                if opt.active:
-                    cls.append("active")
-                rows.append(
-                    Horizontal(
-                        Label("●" if opt.active else " ", classes="picker-mark"),
-                        Label(opt.label, markup=False, classes="picker-label"),
-                        Label(opt.meta, markup=False, classes="picker-meta"),
-                        id=f"picker-opt-{idx}",
-                        classes=" ".join(cls),
-                    )
-                )
-            await scroll.mount(*rows)
-            self.remove_class("hidden")
-            self._scroll_selected_into_view()
 
-    def move(self, delta: int) -> None:
-        if not self._options:
-            return
-        self._index = (self._index + delta) % len(self._options)
-        for idx, row in enumerate(self.query(".picker-row")):
-            row.set_class(idx == self._index, "selected")
-        self._scroll_selected_into_view()
+        def build_row(idx: int, opt: PickerOption, selected_idx: int) -> Widget:
+            cls = ["picker-row"]
+            if idx == selected_idx:
+                cls.append("selected")
+            if opt.active:
+                cls.append("active")
+            return Horizontal(
+                Label("●" if opt.active else " ", classes="picker-mark"),
+                Label(opt.label, markup=False, classes="picker-label"),
+                Label(opt.meta, markup=False, classes="picker-meta"),
+                id=f"{self._row_id_prefix}{idx}",
+                classes=" ".join(cls),
+            )
 
-    def _scroll_selected_into_view(self) -> None:
-        with suppress(NoMatches):
-            row = self.query_one(f"#picker-opt-{self._index}", Horizontal)
-            row.scroll_visible(animate=False)
-
-    def hide(self) -> None:
-        self._render_gen += 1
-        self._options = []
-        self._index = 0
-        self.add_class("hidden")
+        scroll = self.query_one(".picker-scroll", VerticalScroll)
+        await self._replace_items(
+            scroll,
+            options,
+            build_row,
+            initial_index=initial_index,
+            hide_when_empty=False,
+            before_mount=update_header,
+        )
 
     def on_click(self, event: events.Click) -> None:
-        for node in event.widget.ancestors_with_self:
-            if node.id and node.id.startswith("picker-opt-"):
-                with suppress(ValueError, IndexError):
-                    idx = int(node.id.removeprefix("picker-opt-"))
-                    opt = self._options[idx]
-                    event.stop()
-                    self.post_message(self.Selected(opt.id))
-                return
+        opt = self._clicked_item(event)
+        if opt is not None:
+            event.stop()
+            self.post_message(self.Selected(opt.id))
 
 
-class MentionMenu(Vertical):
+class MentionMenu(_SelectableMenu[MentionItem]):
     """Compact fuzzy autocomplete popup for @file mentions."""
+
+    _row_class = "mention-row"
+    _row_id_prefix = "mention-opt-"
+    _scroll_rows = True
 
     class Picked(Message):
         """Posted when the user clicks a mention suggestion row."""
@@ -375,79 +390,22 @@ class MentionMenu(Vertical):
     }
     """
 
-    def __init__(self, *, id: str | None = None, classes: str | None = None) -> None:
-        super().__init__(id=id, classes=classes)
-        self._items: list[MentionItem] = []
-        self._index = 0
-        self._render_lock = asyncio.Lock()
-        self._render_gen = 0
-
-    @property
-    def is_open(self) -> bool:
-        return not self.has_class("hidden") and bool(self._items)
-
     def compose(self) -> ComposeResult:
         yield VerticalScroll(classes="mention-scroll")
 
-    def selected(self) -> MentionItem | None:
-        if not self._items:
-            return None
-        return self._items[self._index]
-
     async def set_items(self, items: list[MentionItem]) -> None:
-        self._render_gen += 1
-        gen = self._render_gen
-        async with self._render_lock:
-            if gen != self._render_gen:
-                return
-            self._items = list(items)
-            self._index = 0
-            scroll = self.query_one(".mention-scroll", VerticalScroll)
-            await scroll.remove_children()
-            if gen != self._render_gen:
-                return
-            if not self._items:
-                self.add_class("hidden")
-                return
-            rows = [
-                Horizontal(
-                    Label(item.label, markup=False, classes="mention-label"),
-                    id=f"mention-opt-{idx}",
-                    classes="mention-row selected" if idx == 0 else "mention-row",
-                )
-                for idx, item in enumerate(self._items)
-            ]
-            await scroll.mount(*rows)
-            self.remove_class("hidden")
-            self._scroll_selected_into_view()
+        def build_row(idx: int, item: MentionItem, selected_idx: int) -> Widget:
+            return Horizontal(
+                Label(item.label, markup=False, classes="mention-label"),
+                id=f"{self._row_id_prefix}{idx}",
+                classes="mention-row selected" if idx == selected_idx else "mention-row",
+            )
 
-    def move(self, delta: int) -> None:
-        if not self._items:
-            return
-        self._index = (self._index + delta) % len(self._items)
-        for idx, row in enumerate(self.query(".mention-row")):
-            row.set_class(idx == self._index, "selected")
-        self._scroll_selected_into_view()
-
-    def _scroll_selected_into_view(self) -> None:
-        with suppress(NoMatches):
-            row = self.query_one(f"#mention-opt-{self._index}", Horizontal)
-            row.scroll_visible(animate=False)
-
-    def hide(self) -> None:
-        self._render_gen += 1
-        self._items = []
-        self._index = 0
-        self.add_class("hidden")
+        scroll = self.query_one(".mention-scroll", VerticalScroll)
+        await self._replace_items(scroll, items, build_row)
 
     def on_click(self, event: events.Click) -> None:
-        for node in event.widget.ancestors_with_self:
-            if node.id and node.id.startswith("mention-opt-"):
-                with suppress(ValueError, IndexError):
-                    idx = int(node.id.removeprefix("mention-opt-"))
-                    item = self._items[idx]
-                    event.stop()
-                    self.post_message(self.Picked(item))
-                return
-
-
+        item = self._clicked_item(event)
+        if item is not None:
+            event.stop()
+            self.post_message(self.Picked(item))

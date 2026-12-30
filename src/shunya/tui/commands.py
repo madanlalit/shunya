@@ -7,22 +7,19 @@ from textual.containers import VerticalScroll
 
 from shunya.config import (
     ConfigError,
-    DEFAULT_CONTEXT_WINDOW,
     DEFAULT_MODEL,
-    DEFAULT_REASONING_EFFORT_CHOICES,
-    delete_config_key,
     save_config_value,
 )
-from shunya.core.agent import AgentSession
 from shunya.core.client import APIError
-from shunya.core.commands import parse_permission_mode
-from shunya.core.models import (
-    is_cache_stale,
-    load_model_catalog,
-    resolve_reasoning_effort,
-    save_model_cache,
-    touch_model_cache,
+from shunya.core.commands import (
+    allowed_thinking_choices,
+    apply_thinking_level,
+    parse_permission_mode,
+    refresh_model_catalog,
+    resume_loaded_session,
+    switch_model,
 )
+from shunya.core.models import is_cache_stale
 from shunya.core.sessions import SessionError, SessionStore
 from shunya.tui.format import fmt_tokens
 from shunya.tui.themes import DEFAULT_THEME
@@ -143,63 +140,33 @@ class CommandsMixin:
         )
 
     def _set_active_model(self, model_id: str) -> None:
-        switched = model_id != self.session.model
-        self.session.model = model_id
-        info = self._models.get(model_id)
-        resolved_window = (
-            info.context_length
-            if info is not None and info.context_length
-            else DEFAULT_CONTEXT_WINDOW
-        )
-        self._context_window = resolved_window
-        self.session.context_window = resolved_window
-        if switched:
-            self.session.reasoning_effort = None
-            try:
-                delete_config_key("reasoning_effort")
-            except ConfigError as exc:
-                self.call_later(
-                    self._post_notice, f"Could not clear thinking setting: {exc}"
-                )
+        result = switch_model(self.session, model_id, self._models)
+        self._context_window = result.context_window
+        if result.warning:
+            self.call_later(
+                self._post_notice, f"Could not clear thinking setting: {result.warning}"
+            )
         self._sync_known_models()
         self._render_chrome()
 
     def _allowed_thinking_choices(self) -> tuple[str, ...]:
-        info = self._models.get(self.session.model)
-        if info is None:
-            return DEFAULT_REASONING_EFFORT_CHOICES
-        if not info.supports_reasoning:
-            return ()
-        return info.reasoning_efforts
+        return allowed_thinking_choices(self.session.model, self._models)
 
     async def _apply_thinking(self, raw_level: str) -> None:
-        level = raw_level.strip().lower()
-        if level == "default":
-            self.session.reasoning_effort = None
-            try:
-                delete_config_key("reasoning_effort")
-            except ConfigError as exc:
-                await self._post_notice(f"Could not save thinking setting: {exc}")
-            self._render_chrome()
-            return
-
-        allowed = self._allowed_thinking_choices()
-        if not allowed:
+        update = apply_thinking_level(self.session, raw_level, self._models)
+        if update.warning:
+            await self._post_notice(f"Could not save thinking setting: {update.warning}")
+        if update.status == "unsupported":
             await self._post_notice(
-                f"{self._model_display_name(self.session.model)} does not support configurable thinking."
+                f"{update.display_name} does not support configurable thinking."
             )
             return
-        if level not in allowed:
-            valid = ", ".join(("default", *allowed))
+        if update.status == "invalid":
+            valid = ", ".join(("default", *update.allowed))
             await self._post_notice(
-                f"Unsupported thinking level: {level} (available: {valid})"
+                f"Unsupported thinking level: {update.level} (available: {valid})"
             )
             return
-        self.session.reasoning_effort = level
-        try:
-            save_config_value("reasoning_effort", level)
-        except ConfigError as exc:
-            await self._post_notice(f"Could not save thinking setting: {exc}")
         self._render_chrome()
 
     async def _open_thinking_picker(self) -> None:
@@ -251,45 +218,34 @@ class CommandsMixin:
 
     async def _refresh_models(self, *, silent: bool = False) -> None:
         try:
-            fetched, new_etag = await self.session.client.list_models(
-                etag=self._models_etag
+            result = await refresh_model_catalog(
+                self.session, etag=self._models_etag
             )
         except APIError as exc:
             if not silent:
                 await self._post_notice(f"Failed to refresh models: {exc}")
             return
 
-        if fetched is None:
-            # 304 Not Modified: keep cached list and bump fetched_at timestamp.
-            try:
-                touched = touch_model_cache(etag=new_etag or self._models_etag)
-                if touched is not None:
-                    self._models_fetched_at = touched
-            except OSError:
-                pass
+        if result.status == "unchanged":
+            if result.touched_at is not None:
+                self._models_fetched_at = result.touched_at
             if not silent:
                 await self._post_notice(f"models up to date ({len(self._models)})")
             return
 
-        if not fetched:
+        if result.status == "empty":
             if not silent:
                 await self._post_notice("Model list endpoint returned no chat models.")
             return
-        try:
-            save_model_cache(fetched, etag=new_etag)
-        except OSError as exc:
-            if not silent:
-                await self._post_notice(f"Could not save model cache: {exc}")
-        # Reload through load_model_catalog so ~/.shunya/models.json overrides apply.
-        catalog = load_model_catalog()
-        self._models = {m.id: m for m in catalog.models}
-        self._models_fetched_at = catalog.fetched_at
-        self._models_etag = catalog.etag
+
+        if result.warning and not silent:
+            await self._post_notice(f"Could not save model cache: {result.warning}")
+        if result.catalog is not None:
+            self._models = {m.id: m for m in result.catalog.models}
+            self._models_fetched_at = result.catalog.fetched_at
+            self._models_etag = result.catalog.etag
         self._sync_known_models()
-        active_info = self._models.get(self.session.model)
-        if active_info is not None and active_info.context_length:
-            self._context_window = active_info.context_length
-            self.session.context_window = active_info.context_length
+        self._context_window = self.session.context_window
         self._render_chrome()
         if not silent:
             await self._post_notice(f"refreshed {len(self._models)} models")
@@ -411,26 +367,8 @@ class CommandsMixin:
             await self._post_notice(str(exc))
             return
 
-        resumed_model = loaded.model or self.session.model
-        info = self._models.get(resumed_model)
-        self._context_window = (
-            info.context_length
-            if info is not None and info.context_length
-            else DEFAULT_CONTEXT_WINDOW
-        )
-
-        active_store = self.session.store
-        self.session = AgentSession.from_loaded(
-            loaded,
-            client=self.session.client,
-            model=resumed_model,
-            cwd=self.session.cwd,
-            tools_enabled=self.session.tools_enabled,
-            permissions=self.session.permissions,
-            max_turns=self.session.max_turns,
-            store=active_store,
-            context_window=self._context_window,
-            reasoning_effort=resolve_reasoning_effort(info, self.session.reasoning_effort),
+        self.session, self._context_window = resume_loaded_session(
+            loaded, self.session, self._models
         )
         self._history = []
         self._history_index = None

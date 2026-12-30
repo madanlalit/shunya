@@ -307,6 +307,10 @@ class TurnsMixin:
             if turn is None:
                 return
             await self._flush_stream()
+            if self.session.last_persist_error:
+                await self._post_notice(
+                    f"Failed to save session: {self.session.last_persist_error}"
+                )
             self._scroll_to_bottom()
         finally:
             self._reset_turn_state()
