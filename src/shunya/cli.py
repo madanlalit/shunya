@@ -9,6 +9,7 @@ from pathlib import Path
 
 from rich.markup import escape
 
+from shunya import __version__
 from shunya.config import ConfigError, LLMConfig
 from shunya.core.agent import AgentSession
 from shunya.core.client import APIError, LLMClient
@@ -50,6 +51,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="shunya",
         description="A minimal coding agent harness.",
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
     parser.add_argument("-p", "--prompt", help="Run one prompt headlessly and exit.")
     parser.add_argument("-m", "--model", help="Override the Sarvam model name.")

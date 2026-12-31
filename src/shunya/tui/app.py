@@ -19,6 +19,7 @@ from textual.content import Content
 from textual.widgets import Rule, Static, TextArea
 from textual.worker import Worker
 
+from shunya import __version__
 from shunya.config import (
     DEFAULT_CONTEXT_WINDOW,
     DEFAULT_LOGO,
@@ -141,7 +142,10 @@ class ShunyaApp(CommandsMixin, TurnsMixin, App[None]):
         return dict(THEME_VARIABLE_DEFAULTS)
 
     def _header_workspace_label(self) -> Content:
-        return Content.assemble((short_cwd(self.session.cwd), "$text-muted"))
+        return Content.assemble(
+            (short_cwd(self.session.cwd), "$text-muted"),
+            (f"  ·  v{__version__}", "$text-muted"),
+        )
 
     def _sync_theme_accent_class(self) -> None:
         theme = self.current_theme
