@@ -1,16 +1,18 @@
-# shunya todo (bash-only harness)
+# shunya todo (bash only harness)
 
-## P0 - Before daily use
+## P0: Before daily use
 [ ] Save oversized bash output to a temp file and include its path in the truncation notice instead of dropping the middle.
-[ ] Improve PermissionGate for bash-only mode (e.g. allow read-only commands or patterns without prompting while gating destructive ones).
+[ ] Improve PermissionGate for bash only mode (allow read only commands or patterns without prompting while gating destructive ones).
 [ ] Persist each completed tool step during ask() so Esc/Ctrl+C keeps finished steps and only rolls back an incomplete step.
-[ ] Handle finish_reason == "length" explicitly in AgentSession.ask() instead of failing on truncated tool JSON or accepting half-finished replies.
-[ ] Add steering and follow-up message queues while busy (inject steering after the current step, run follow-ups after the turn, return queued messages to the editor on abort).
-[ ] Optimize KV / prompt caching (keep system prompt and message prefix stable/cache-friendly, support prompt cache headers if needed) and track cached_input tokens in TokenUsage with cost/savings in /usage.
+[ ] Handle finish_reason == "length" explicitly in AgentSession.ask() instead of failing on truncated tool JSON or accepting half finished replies.
+[ ] Add steering and follow up message queues while busy (inject steering after the current step, run follow ups after the turn, return queued messages to the editor on abort).
+[ ] Add offline protocol tests (httpx2.MockTransport) and a small local eval harness; pass on_delta in run_headless() so streaming SSE is always exercised.
+[ ] Optimize KV / prompt caching (keep system prompt and message prefix stable for caching, support prompt cache headers if needed) and track cached_input tokens in TokenUsage with cost/savings in /usage.
 
-## P1 - Next upgrades
+## P1: Next upgrades
 [ ] Add !cmd direct shell escape in the prompt to run commands locally and optionally attach output to context.
 [ ] Load global ~/.shunya/AGENTS.md and walk parent directories for nested AGENTS.md files.
 [ ] Add --json headless output mode streaming AgentEvent records as JSONL.
-[ ] Add tree-structured sessions (id / parent_id) for branching, rewind, and fork.
-[ ] Add project trust check before loading repo-local configs, prompt templates, or skills.
+[ ] Add tree structured sessions (id / parent_id) for branching, rewind, and fork.
+[ ] Add project trust check before loading local repo configs, prompt templates, or skills.
+[ ] Add Pi Durable-style mid-turn crash recovery: write fsynced WAL checkpoints per step (user, assistant tool_calls, tool_intent before bash, tool result, turn_done), reconcile incomplete turns on load without auto-replaying interrupted bash commands (synthesize unknown-outcome tool result or prompt user), factor continue_turn() out of ask(), and surface recovery (continue / retry / discard) on -c/-r in REPL/TUI.
