@@ -236,7 +236,19 @@ async def run_repl(
                 session.reset()
                 err_console.print("[dim]Started a new session.[/]")
             elif cmd_name == "usage":
-                err_console.print(escape(format_usage(session, context_window)))
+                info = next(
+                    (m for m in load_model_catalog().models if m.id == session.model),
+                    None,
+                )
+                err_console.print(
+                    escape(
+                        format_usage(
+                            session,
+                            context_window,
+                            pricing=info.pricing if info is not None else None,
+                        )
+                    )
+                )
             elif cmd_name == "compact":
                 instructions = " ".join(cmd_args).strip() or None
                 err_console.print("[dim]compacting context…[/]")

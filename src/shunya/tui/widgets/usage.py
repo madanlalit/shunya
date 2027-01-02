@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from textual import events
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
@@ -10,6 +12,7 @@ from textual.message import Message
 from textual.widgets import Label, Static
 
 from shunya.core.agent import AgentSession
+from shunya.core.commands import cache_hit_pct, estimate_usage_cost
 from shunya.tui.format import (
     context_accent,
     context_bar,
@@ -114,8 +117,18 @@ class UsagePanel(Vertical):
             yield Label("total", classes="usage-label")
             yield Static("", id="usage-total", classes="usage-value")
             yield Static("", id="usage-total-meta", classes="usage-meta")
+        with Horizontal(id="usage-cache-row", classes="usage-row hidden"):
+            yield Label("cache", classes="usage-label")
+            yield Static("", markup=False, id="usage-cache", classes="usage-value")
+            yield Static("", markup=False, id="usage-cache-meta", classes="usage-meta")
 
-    def show_usage(self, session: AgentSession, context_window: int) -> None:
+    def show_usage(
+        self,
+        session: AgentSession,
+        context_window: int,
+        *,
+        pricing: dict[str, Any] | None = None,
+    ) -> None:
         self.query_one("#usage-model", Static).update(session.model)
         self.query_one("#usage-model-meta", Static).update(
             f"permissions: {session.permissions.mode}"
@@ -154,6 +167,25 @@ class UsagePanel(Vertical):
         self.query_one("#usage-total-meta", Static).update(
             f"in {fmt_tokens(total.prompt_tokens)}  out {fmt_tokens(total.completion_tokens)}"
         )
+
+        cache_row = self.query_one("#usage-cache-row", Horizontal)
+        est = estimate_usage_cost(total, pricing) if total.total_tokens > 0 else None
+        if total.cached_tokens > 0 or est is not None:
+            if total.cached_tokens > 0 and total.prompt_tokens > 0:
+                cache_val = f"{fmt_tokens(total.cached_tokens)} ({cache_hit_pct(total)}%)"
+            else:
+                cache_val = "0 (0%)"
+            meta_parts: list[str] = []
+            if est is not None:
+                currency, cost, savings = est
+                meta_parts.append(f"est {currency} {cost:.4f}")
+                if savings > 0:
+                    meta_parts.append(f"saved {currency} {savings:.4f}")
+            self.query_one("#usage-cache", Static).update(cache_val)
+            self.query_one("#usage-cache-meta", Static).update("  ".join(meta_parts))
+            cache_row.remove_class("hidden")
+        else:
+            cache_row.add_class("hidden")
 
         self.remove_class("hidden")
 

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import shlex
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from shunya.config import (
     ConfigError,
@@ -26,6 +27,7 @@ from shunya.core.permissions import PermissionMode
 
 if TYPE_CHECKING:
     from shunya.core.agent import AgentSession
+    from shunya.core.client import TokenUsage
     from shunya.core.sessions import LoadedSession
 
 
@@ -142,24 +144,83 @@ def parse_permission_mode(raw: str) -> PermissionMode | None:
     return None
 
 
-def format_usage(session: AgentSession, context_window: int) -> str:
-    """Format cumulative, last-turn, and context-window token stats."""
+def _parse_rate(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    rate = float(value)
+    if not math.isfinite(rate) or rate < 0:
+        return None
+    return rate
+
+
+def cache_hit_pct(usage: TokenUsage) -> int:
+    """Return rounded cached-prompt hit percentage (0..100)."""
+    if usage.cached_tokens <= 0 or usage.prompt_tokens <= 0:
+        return 0
+    return int(round(min(1.0, usage.cached_tokens / usage.prompt_tokens) * 100))
+
+
+def estimate_usage_cost(
+    usage: TokenUsage,
+    pricing: dict[str, Any] | None,
+) -> tuple[str, float, float] | None:
+    """Return ``(currency, cost, cache_savings)`` using per-1M-token rates, or None."""
+    if not isinstance(pricing, dict):
+        return None
+    in_rate = _parse_rate(pricing.get("input"))
+    out_rate = _parse_rate(pricing.get("output"))
+    if in_rate is None or out_rate is None:
+        return None
+    cached_rate = _parse_rate(pricing.get("cached_input"))
+    if cached_rate is None:
+        cached_rate = in_rate
+    cached = min(max(0, usage.cached_tokens), max(0, usage.prompt_tokens))
+    uncached = max(0, usage.prompt_tokens - cached)
+    cost = (uncached * in_rate + cached * cached_rate + usage.completion_tokens * out_rate) / 1_000_000
+    savings = (cached * max(0.0, in_rate - cached_rate)) / 1_000_000
+    raw_currency = pricing.get("currency")
+    currency = raw_currency.strip() if isinstance(raw_currency, str) else ""
+    if not currency:
+        return None
+    return currency, cost, savings
+
+
+def _fmt_cached_suffix(usage: TokenUsage) -> str:
+    if usage.cached_tokens <= 0 or usage.prompt_tokens <= 0:
+        return ""
+    return f" / cached {usage.cached_tokens:,} ({cache_hit_pct(usage)}%)"
+
+
+def format_usage(
+    session: AgentSession,
+    context_window: int,
+    *,
+    pricing: dict[str, Any] | None = None,
+) -> str:
+    """Format cumulative, last-turn, cache hit, cost, and context-window stats."""
     ctx_used = session.last_usage.prompt_tokens + session.last_usage.completion_tokens
     pct = int(round(min(1.0, ctx_used / context_window) * 100)) if context_window > 0 else 0
+    last = session.last_turn_usage
+    total = session.usage
     lines = [
         f"Model:        {session.model}",
         f"Context:      {ctx_used:,} / {context_window:,} ({pct}%)",
         (
-            f"Last turn:    {session.last_turn_usage.total_tokens:,} tok "
-            f"(in {session.last_turn_usage.prompt_tokens:,} / "
-            f"out {session.last_turn_usage.completion_tokens:,})"
+            f"Last turn:    {last.total_tokens:,} tok "
+            f"(in {last.prompt_tokens:,} / "
+            f"out {last.completion_tokens:,}{_fmt_cached_suffix(last)})"
         ),
         (
-            f"Session:      {session.usage.total_tokens:,} tok "
-            f"(in {session.usage.prompt_tokens:,} / "
-            f"out {session.usage.completion_tokens:,})"
+            f"Session:      {total.total_tokens:,} tok "
+            f"(in {total.prompt_tokens:,} / "
+            f"out {total.completion_tokens:,}{_fmt_cached_suffix(total)})"
         ),
     ]
+    est = estimate_usage_cost(total, pricing) if total.total_tokens > 0 else None
+    if est is not None:
+        currency, cost, savings = est
+        saved_note = f" (saved {currency} {savings:.4f})" if savings > 0 else ""
+        lines.append(f"Est. cost:    {currency} {cost:.4f}{saved_note} (@ current model rate)")
     if session.store is not None and session.store.session_id:
         lines.append(f"Session ID:   {session.store.session_id}")
     return "\n".join(lines)

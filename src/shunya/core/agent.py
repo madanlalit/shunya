@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -100,6 +101,7 @@ def _add_usage(a: TokenUsage, b: TokenUsage) -> TokenUsage:
         prompt_tokens=a.prompt_tokens + b.prompt_tokens,
         completion_tokens=a.completion_tokens + b.completion_tokens,
         total_tokens=a.total_tokens + b.total_tokens,
+        cached_tokens=a.cached_tokens + b.cached_tokens,
     )
 
 
@@ -175,6 +177,16 @@ class AgentSession:
     last_turn_usage: TokenUsage = field(default_factory=TokenUsage, init=False)
     last_persist_error: str | None = field(default=None, init=False)
     last_summary: str | None = field(default=None, init=False)
+    _fallback_affinity: str = field(
+        default_factory=lambda: uuid.uuid4().hex, init=False
+    )
+
+    @property
+    def cache_key(self) -> str:
+        """Stable per-session identifier sent as x-session-affinity for KV caching."""
+        if self.store is not None and self.store.session_id:
+            return self.store.session_id
+        return self._fallback_affinity
 
     def __post_init__(self) -> None:
         self.cwd = self.cwd.resolve()
@@ -241,6 +253,7 @@ class AgentSession:
         self.last_turn_usage = TokenUsage()
         self.last_persist_error = None
         self.last_summary = None
+        self._fallback_affinity = uuid.uuid4().hex
         self.permissions.reset()
         if self.store is not None:
             self.store.start_new(
@@ -407,6 +420,7 @@ class AgentSession:
                     "model": self.model,
                     "tools": tools,
                     "tool_choice": tool_choice,
+                    "session_affinity": self.cache_key,
                     "on_delta": on_delta,
                 }
                 if self.reasoning_effort is not None:

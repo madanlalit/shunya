@@ -21,6 +21,7 @@ RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_RETRY_BASE_DELAY = 0.5
 DEFAULT_RETRY_MAX_DELAY = 10.0
+DEFAULT_MAX_RETRY_AFTER = 60.0
 
 
 class APIError(RuntimeError):
@@ -34,6 +35,7 @@ class TokenUsage:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    cached_tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -67,12 +69,14 @@ class LLMClient:
         max_retries: int = DEFAULT_MAX_RETRIES,
         retry_base_delay: float = DEFAULT_RETRY_BASE_DELAY,
         retry_max_delay: float = DEFAULT_RETRY_MAX_DELAY,
+        max_retry_after: float = DEFAULT_MAX_RETRY_AFTER,
     ) -> None:
         self.config = config
         self._owns_http = http_client is None
         self._max_retries = max(0, max_retries)
         self._retry_base_delay = max(0.0, retry_base_delay)
         self._retry_max_delay = max(0.0, retry_max_delay)
+        self._max_retry_after = max(self._retry_max_delay, max_retry_after)
         self._http = http_client or httpx2.AsyncClient(
             base_url=config.base_url,
             headers={"Authorization": f"Bearer {config.api_key}"},
@@ -129,6 +133,7 @@ class LLMClient:
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
         reasoning_effort: str | None = None,
+        session_affinity: str | None = None,
         on_delta: Callable[[str], None] | None = None,
         on_reasoning: Callable[[str], None] | None = None,
         on_retry: Callable[[int, int, float, str], None] | None = None,
@@ -148,6 +153,10 @@ class LLMClient:
         if streaming:
             payload["stream"] = True
             payload["stream_options"] = {"include_usage": True}
+
+        req_headers: dict[str, str] = {}
+        if session_affinity:
+            req_headers["x-session-affinity"] = session_affinity
 
         emitted = False
 
@@ -171,7 +180,11 @@ class LLMClient:
             suffix = f" (after {attempt + 1} attempts)" if attempt > 0 else ""
             try:
                 if not streaming:
-                    resp = await self._http.post("/chat/completions", json=payload)
+                    resp = await self._http.post(
+                        "/chat/completions",
+                        json=payload,
+                        headers=req_headers or None,
+                    )
                     resp.raise_for_status()
                     try:
                         data = resp.json()
@@ -185,7 +198,7 @@ class LLMClient:
                     "POST",
                     "/chat/completions",
                     json=payload,
-                    headers={"Accept": "text/event-stream"},
+                    headers={"Accept": "text/event-stream", **req_headers},
                 ) as resp:
                     if resp.is_error:
                         await resp.aread()
@@ -211,9 +224,13 @@ class LLMClient:
                         self._retry_base_delay,
                         self._retry_max_delay,
                         retry_after=retry_after,
+                        max_retry_after=self._max_retry_after,
                     )
                     if on_retry is not None:
-                        on_retry(attempt + 1, self._max_retries, delay, f"HTTP {status}")
+                        reason = _format_http_retry_reason(
+                            exc.response, retry_after=retry_after, delay=delay
+                        )
+                        on_retry(attempt + 1, self._max_retries, delay, reason)
                     await asyncio.sleep(delay)
                     continue
                 detail = exc.response.text.strip()[:500]
@@ -354,6 +371,35 @@ class LLMClient:
         )
 
 
+def _format_http_retry_reason(
+    resp: httpx2.Response,
+    *,
+    retry_after: float | None,
+    delay: float,
+) -> str:
+    base = f"HTTP {resp.status_code}"
+    detail = ""
+    try:
+        data = resp.json()
+    except ValueError:
+        data = None
+    if isinstance(data, dict):
+        err = data.get("error")
+        if isinstance(err, dict):
+            msg = err.get("message") or err.get("code")
+        else:
+            msg = err if isinstance(err, str) else None
+        msg = msg or data.get("message") or data.get("detail")
+        if isinstance(msg, str):
+            detail = " ".join(msg.split())
+    if len(detail) > 80:
+        detail = detail[:79] + "…"
+    reason = f"{base}: {detail}" if detail else base
+    if retry_after is not None and retry_after > delay + 0.5:
+        reason = f"{reason} (retry-after {retry_after:.0f}s)"
+    return reason
+
+
 def _parse_retry_after(value: str | None) -> float | None:
     if not value:
         return None
@@ -379,9 +425,10 @@ def _retry_delay(
     max_delay: float,
     *,
     retry_after: float | None = None,
+    max_retry_after: float = DEFAULT_MAX_RETRY_AFTER,
 ) -> float:
     if retry_after is not None:
-        return min(max_delay, retry_after)
+        return min(max_retry_after, retry_after)
     exp = min(max_delay, base_delay * (2**attempt))
     return min(max_delay, exp * random.uniform(0.8, 1.2))
 
@@ -407,14 +454,28 @@ def _normalize_tool_call(raw: dict[str, Any], index: int) -> ToolCall:
     )
 
 
+def parse_non_negative_int(value: Any) -> int:
+    """Return value if it is a non-negative int (excluding bool), else 0."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
 def _parse_usage(raw: dict[str, Any] | None) -> TokenUsage:
     if not raw or not isinstance(raw, dict):
         return TokenUsage()
-    prompt = raw.get("prompt_tokens") or 0
-    completion = raw.get("completion_tokens") or 0
-    total = raw.get("total_tokens") or (prompt + completion)
+    prompt = parse_non_negative_int(raw.get("prompt_tokens"))
+    completion = parse_non_negative_int(raw.get("completion_tokens"))
+    total = parse_non_negative_int(raw.get("total_tokens")) or (prompt + completion)
+    details = raw.get("prompt_tokens_details")
+    cached = (
+        parse_non_negative_int(details.get("cached_tokens"))
+        if isinstance(details, dict)
+        else 0
+    )
     return TokenUsage(
         prompt_tokens=prompt,
         completion_tokens=completion,
         total_tokens=total,
+        cached_tokens=cached,
     )

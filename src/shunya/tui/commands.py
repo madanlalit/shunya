@@ -28,7 +28,6 @@ from shunya.tui.widgets import (
     PickerOption,
     PromptInput,
     ShunyaLogo,
-    UsagePanel,
 )
 from shunya.tui.widgets.logo import LOGO_MODES
 
@@ -393,9 +392,7 @@ class CommandsMixin:
             self.exit()
             return
         if name == "usage":
-            self.query_one("#usage-panel", UsagePanel).show_usage(
-                self.session, self._context_window
-            )
+            self._show_usage()
             return
         if name == "compact":
             instructions = " ".join(args).strip() or None

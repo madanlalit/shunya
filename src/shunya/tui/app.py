@@ -674,6 +674,14 @@ class ShunyaApp(CommandsMixin, TurnsMixin, App[None]):
 
         self._worker = self._run_turn(expanded.llm_prompt)
 
+    def _show_usage(self) -> None:
+        info = self._models.get(self.session.model)
+        self.query_one("#usage-panel", UsagePanel).show_usage(
+            self.session,
+            self._context_window,
+            pricing=info.pricing if info is not None else None,
+        )
+
     def on_context_ring_clicked(self, event: ContextRing.Clicked) -> None:
         panel = self.query_one("#usage-panel", UsagePanel)
         if panel.is_open:
@@ -683,7 +691,7 @@ class ShunyaApp(CommandsMixin, TurnsMixin, App[None]):
             self.query_one("#slash-menu", SlashMenu).hide()
             self._hide_mention_menu()
             self._close_picker()
-            panel.show_usage(self.session, self._context_window)
+            self._show_usage()
 
     def _update_context_usage(self, extra: int = 0) -> None:
         if not self.is_running or not self.is_mounted:

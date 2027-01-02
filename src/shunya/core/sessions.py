@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from shunya.config import SESSIONS_DIR
-from shunya.core.client import TokenUsage
+from shunya.core.client import TokenUsage, parse_non_negative_int
 from shunya.core.compaction import format_compaction_message
 
 SESSION_VERSION = 1
@@ -34,19 +34,22 @@ def _usage_to_dict(usage: TokenUsage) -> dict[str, int]:
         "prompt_tokens": usage.prompt_tokens,
         "completion_tokens": usage.completion_tokens,
         "total_tokens": usage.total_tokens,
+        "cached_tokens": usage.cached_tokens,
     }
 
 
 def _usage_from_dict(raw: Any) -> TokenUsage:
     if not isinstance(raw, dict):
         return TokenUsage()
-    prompt = raw.get("prompt_tokens") or 0
-    completion = raw.get("completion_tokens") or 0
-    total = raw.get("total_tokens") or (prompt + completion)
+    prompt = parse_non_negative_int(raw.get("prompt_tokens"))
+    completion = parse_non_negative_int(raw.get("completion_tokens"))
+    total = parse_non_negative_int(raw.get("total_tokens")) or (prompt + completion)
+    cached = parse_non_negative_int(raw.get("cached_tokens"))
     return TokenUsage(
         prompt_tokens=prompt,
         completion_tokens=completion,
         total_tokens=total,
+        cached_tokens=cached,
     )
 
 
