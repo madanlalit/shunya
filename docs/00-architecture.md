@@ -177,4 +177,4 @@ Notice the clean layering:
 | [02-agent-loop.md](02-agent-loop.md) | `core/client.py`, `core/tools.py`, `core/permissions.py`, `core/agent.py` | Done |
 | [03-context-and-sessions.md](03-context-and-sessions.md) | `core/context.py`, `core/mentions.py`, `core/compaction.py`, `core/sessions.py` | Done |
 | [04-frontends.md](04-frontends.md) | `cli.py`, `repl.py`, `tui/` (brief summary for `logo.py` & `app.tcss`) | Done |
-| [review-findings.md](review-findings.md) | Consolidated review findings ranked by severity and mapped to [`../todo.txt`](../todo.txt) | Done |
+| [review-findings.md](review-findings.md) | Consolidated review findings ranked by severity and mapped to `todo.txt` | Done |

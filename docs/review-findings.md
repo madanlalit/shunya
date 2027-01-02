@@ -1,6 +1,6 @@
 # Review Findings (Consolidated)
 
-All findings collected during the full review of `shunya` at commit `89eab24`, ranked by severity and mapped to [`../todo.txt`](../todo.txt).
+All findings collected during the full review of `shunya` at commit `89eab24`, ranked by severity and mapped to `todo.txt`.
 
 Already fixed in commit `89eab24`: shared command helpers extracted into `core/commands.py`, `repl.py` split from `cli.py`, atomic writes consolidated in `config.py`, popup menu boilerplate deduplicated in `menus.py`, streaming `_read_summary()` in `sessions.py`, `finally` task cleanup on cancel in `tools.py`, compaction `on_retry` forwarded in auto compaction, and `last_persist_error` surfaced in `TurnsMixin._finish_turn()`.
 

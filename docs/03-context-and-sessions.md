@@ -130,10 +130,10 @@ Written by [`sessions.py:158-263`](../src/shunya/core/sessions.py#L158-L263):
 | Severity | Finding | Location | Action |
 | --- | --- | --- | --- |
 | Efficiency | `_slice_attachment()` calls `read_bytes()` on the entire file even when slicing a small line range | [`mentions.py:257-267`](../src/shunya/core/mentions.py#L257-L267) | Open file and read at most `512_000` bytes when `is_slice` is True |
-| P0 Hook | `build_system_prompt()` keeps `messages[0]` static (already good for KV caching), and `compaction.py` keeps recent turns verbatim | [`context.py:101-138`](../src/shunya/core/context.py#L101-L138), [`compaction.py:128-158`](../src/shunya/core/compaction.py#L128-L158) | Keep prefix stable when adding P0 steering/cache headers ([`todo.txt`](../todo.txt)) |
+| P0 Hook | `build_system_prompt()` keeps `messages[0]` static (already good for KV caching), and `compaction.py` keeps recent turns verbatim | [`context.py:101-138`](../src/shunya/core/context.py#L101-L138), [`compaction.py:128-158`](../src/shunya/core/compaction.py#L128-L158) | Keep prefix stable when adding P0 steering/cache headers (`todo.txt`) |
 | Edge case | `find_cut_point()` returns `None` when a single oversized turn exceeds the threshold | [`compaction.py:128-158`](../src/shunya/core/compaction.py#L128-L158) | Partly mitigated once P0 temp file truncation keeps tool results small |
 | Edge case | `_SUBMIT_MENTION_RE` cannot match paths containing spaces | [`mentions.py:39`](../src/shunya/core/mentions.py#L39) | Optional quoted syntax (`@"path with spaces"`) later |
 | Edge case | `MentionIndex` never refreshes when the workspace changes mid session | [`mentions.py:187-197`](../src/shunya/core/mentions.py#L187-L197) | Add lightweight TTL or refresh on new turn / `/model` |
-| P1 | `load_instruction_files()` ignores `~/.shunya/AGENTS.md` and intermediate parent dirs | [`context.py:24-35`](../src/shunya/core/context.py#L24-L35) | Tracked in [`todo.txt`](../todo.txt) |
-| P1 | `SessionStore` is strictly linear (no `id` / `parent_id` branching) | [`sessions.py:158-263`](../src/shunya/core/sessions.py#L158-L263) | Tracked in [`todo.txt`](../todo.txt) |
+| P1 | `load_instruction_files()` ignores `~/.shunya/AGENTS.md` and intermediate parent dirs | [`context.py:24-35`](../src/shunya/core/context.py#L24-L35) | Tracked in `todo.txt` |
+| P1 | `SessionStore` is strictly linear (no `id` / `parent_id` branching) | [`sessions.py:158-263`](../src/shunya/core/sessions.py#L158-L263) | Tracked in `todo.txt` |
 | Minor | `summarize_messages()` drops `reasoning` text when estimating tokens | [`compaction.py:87-99`](../src/shunya/core/compaction.py#L87-L99) | Fine since reasoning is not sent back in follow up turns |

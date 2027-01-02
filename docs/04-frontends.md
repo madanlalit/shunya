@@ -130,8 +130,8 @@ Input key precedence: `ApprovalBar` → `UsagePanel` → `OptionPicker` → `Men
 
 | Severity | Finding | Location | Action |
 | --- | --- | --- | --- |
-| Bug (P0) | `run_headless()` skips `on_delta`, diverging from REPL/TUI SSE streaming | [`cli.py:23-26`](../src/shunya/cli.py#L23-L26) | Pass a no op `on_delta` (or stream flag) so all frontends share `_parse_stream()` ([`todo.txt`](../todo.txt)) |
-| UX (P0) | TUI disables input while busy (no steering or follow up queue) | [`app.py:604`](../src/shunya/tui/app.py#L604), [`turns.py:77`](../src/shunya/tui/turns.py#L77) | Tracked in [`todo.txt`](../todo.txt) |
+| Bug (P0) | `run_headless()` skips `on_delta`, diverging from REPL/TUI SSE streaming | [`cli.py:23-26`](../src/shunya/cli.py#L23-L26) | Pass a no op `on_delta` (or stream flag) so all frontends share `_parse_stream()` (`todo.txt`) |
+| UX (P0) | TUI disables input while busy (no steering or follow up queue) | [`app.py:604`](../src/shunya/tui/app.py#L604), [`turns.py:77`](../src/shunya/tui/turns.py#L77) | Tracked in `todo.txt` |
 | Perf | `ShunyaMarkdown.update(turn.step_text)` reparses the entire reply every 50ms | [`turns.py:288`](../src/shunya/tui/turns.py#L288) | Optimize only if long streaming replies feel slow |
 | Minor | Manual `/compact` omits `on_event`, hiding transient retry status | [`repl.py:242`](../src/shunya/repl.py#L242), [`turns.py:86`](../src/shunya/tui/turns.py#L86) | Pass `on_event` and handle `RequestRetrying` when `_compacting` |
 | Minor | `_split_attached_context()` can mis split a literal pasted `<attached-context>` block | [`app.py:725-751`](../src/shunya/tui/app.py#L725-L751) | Store attachment metadata in JSONL if it ever becomes an issue |
